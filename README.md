@@ -2,22 +2,23 @@
 
 Read this documentation in [English](README.md) or [Bahasa Indonesia](README.id.md).
 
-`orange-mcp` turns [Orange Data Mining](https://orangedatamining.com/) ([biolab/orange3](https://github.com/biolab/orange3)) into a Model Context Protocol (MCP) server with `37` callable tools over `stdio` or Streamable HTTP.
+`orange-mcp` turns [Orange Data Mining](https://orangedatamining.com/) ([biolab/orange3](https://github.com/biolab/orange3)) into a Model Context Protocol (MCP) server with `47` callable tools over `stdio` or Streamable HTTP, plus live bi-directional control over an open Orange Desktop application window (`orange-live`).
 
-Normally, an Orange workflow lives inside desktop windows driven by mouse clicks. An AI agent or automation script cannot inspect a pickled `.ows` file safely, wire widgets together, adjust live Qt controls, read intermediate signal tables, or grab Chromium-rendered `Corpus Viewer` panes without writing custom glue code every time. `orange-mcp` exposes the full Orange platform through one protocol: static `.ows` security auditing, dynamic registry discovery across core Orange and official add-ons, programmatic workflow authoring, live Qt widget control, signal payload reading, native HTML reports, vector plot export, high-DPI screenshots, and direct headless Python execution.
+Normally, an Orange workflow lives inside desktop windows driven by mouse clicks. An AI agent or automation script cannot inspect a pickled `.ows` file safely, wire widgets together, adjust live Qt controls, read intermediate signal tables, collaborate with a user inside the visible Orange canvas, or grab Chromium-rendered `Corpus Viewer` panes without writing custom glue code every time. `orange-mcp` exposes both headless automation and the open desktop GUI through one protocol: static `.ows` security auditing, dynamic registry discovery across core Orange and official add-ons, live desktop attachment with shared undo history, programmatic workflow authoring, Qt widget control, signal payload reading, native HTML reports, vector plot export, high-DPI screenshots, and direct Python execution.
 
 ---
 
-## Why the Server Is Split Between Two Threads
+## Why the Server Splits Threads and Bridges the Desktop GUI
 
 On Windows, PyQt5 and `QtWebEngineWidgets` require `QApplication` to own the main OS thread, and `Qt.AA_ShareOpenGLContexts` must be set before `QApplication` initializes. Meanwhile, the MCP Python SDK (`mcp>=2.0.0`) runs an `anyio` async transport loop.
 
-Because blocking the main thread prevents Qt paint events, WebEngine loading, and Orange's `WidgetsSignalManager` queue from draining, `orange-mcp` reverses the usual server layout in [`server.py`](src/orange_mcp/server.py):
+Because blocking the main thread prevents Qt paint events, WebEngine loading, and Orange's `WidgetsSignalManager` queue from draining, `orange-mcp` reverses the usual server layout in [`server.py`](src/orange_mcp/server.py) and adds an authenticated localhost bridge in [`live_bridge.py`](src/orange_mcp/live_bridge.py) when interacting with a visible Orange window:
 
 1. `main()` initializes `QApplication` on the main thread and enters `app.exec_()`.
 2. A background daemon thread (`orange-mcp-transport`) runs `anyio.run(mcp.run_stdio_async)` or `mcp.run_streamable_http_async(...)`.
 3. Pure Python operations (`ows.py`, `catalog` dataset/add-on metadata, and `core_engine.py`) execute immediately without touching Qt.
-4. Any live workflow, registry, control, report, or capture call goes through `_runtime.run_on_qt(...)`, which emits a `Qt.QueuedConnection` signal onto the main thread and waits on a `concurrent.futures.Future`.
+4. Embedded Qt calls go through `_runtime.run_on_qt(...)` (`Qt.QueuedConnection` + `Future`) into an in-process [`SchemeSession`](src/orange_mcp/scheme_session.py).
+5. When attached to a visible Orange Desktop window (`orange-live` / `python -m orange_mcp.live_bridge`), `_runtime._dispatch()` forwards workflow, control, signal, undo/redo, popup, and capture calls over localhost HTTP JSON-RPC (`127.0.0.1:<port>/rpc`, Bearer token auth, instance discovery via `~/.orange-mcp/instances/orange_<pid>.json`) into `BridgeOMain`, which dispatches onto the live `MainWindow`'s main Qt thread.
 
 ```text
 MCP Client (Antigravity / Claude Desktop / Cursor / Python Client)
@@ -31,21 +32,25 @@ orange_mcp.server (Worker Thread / anyio)
    │     ├── catalog.py      -> built-in & remote datasets, PyPI official add-on feed
    │     └── core_engine.py  -> Orange.data, preprocess, distance, clustering, ML evaluation
    │
-   └── Qt Dispatch Path (Qt.QueuedConnection + Future)
-         ▼
-   orange_mcp.runtime (Main Thread QApplication + QtWebEngine)
-         ├── QtWidgetRegistry        (286 widgets across 25 categories with all 18 add-ons)
-         ├── WidgetsScheme           (live node creation, auto-channel linking, .ows saving)
-         ├── WidgetsSignalManager    (idle settling, LazyValue inspection, table pagination)
-         ├── widget_introspect.py    (settingsHandler, CallFront controls, OWReport, graph_writers)
-         └── SchemeEditWidget / Qt   (2x high-DPI canvas PNGs & WebEngine-synced screenshots)
+   └── Qt Dispatch Router (OrangeRuntime._dispatch)
+         │
+         ├── Embedded Mode (Qt.QueuedConnection -> local SchemeSession)
+         │     └── headless WidgetsScheme + WidgetsSignalManager + offscreen Qt/WebEngine
+         │
+         └── Live Desktop Mode (Bearer HTTP JSON-RPC -> 127.0.0.1:<port>/rpc)
+               ▼
+         orange-live (Detached Orange.canvas.mainwindow.MainWindow Process)
+               ├── Discovery Lockfile (~/.orange-mcp/instances/orange_<pid>.json)
+               ├── SchemeEditWidget   (shared QUndoStack + live mouse/MCP node sync)
+               ├── Live Qt Popups     (double-click equivalent via orange_live_open_widget)
+               └── Live Signal/Plot/Capture (reads & exports what sits on screen)
 ```
 
 ---
 
 ## End-to-End Workflows
 
-Rather than treating each tool in isolation, `orange-mcp` is organized around five practical ways you work with Orange.
+Rather than treating each tool in isolation, `orange-mcp` is organized around six practical ways you work with Orange.
 
 ### Flow 1: Audit, Patch, and Run an Existing `.ows` File Safely
 
@@ -133,6 +138,29 @@ When a task needs statistics, preprocessing, clustering, or cross-validation sco
 4. `orange_core_evaluate_models`: evaluates any combination of `Orange.modelling`, `Orange.classification`, or `Orange.regression` learners using `CrossValidation`, `ShuffleSplit`, `LeaveOneOut`, `TestOnTrainingData`, or `TestOnTestData`, returning classification (`CA`, `AUC`, `F1`, `Prec`, `Recall`, `MCC`, `LogLoss`) or regression (`MSE`, `RMSE`, `MAE`, `R2`, `SMAPE`) scores.
 5. `orange_core_run_python`: executes a Python snippet with `Orange`, `Table`, `Domain`, `np`, and optional loaded `data` pre-bound, capturing `stdout`, JSON-safe `result`, and optional `out_data` table summaries.
 
+### Flow 6: Drive the Live Orange Desktop Window Together (`orange_live_*`)
+
+Instead of staying headless, an MCP client can launch or attach to a real interactive Orange Data Mining Desktop window on your screen so humans and AI edit the same workflow side by side:
+
+```text
+orange-live CLI  OR  orange_live_launch
+   │  (boots Orange.canvas MainWindow + localhost Bearer JSON-RPC server)
+   ▼
+orange_live_list_instances ──► orange_live_attach
+   │  (routes add_node, connect_nodes, configure_widget, capture_* to MainWindow)
+   ├──► Human edits canvas with mouse  <──►  MCP edits via SchemeEditWidget
+   │      (node map dynamically re-syncs; both share one QUndoStack)
+   ├──► orange_live_open_widget / orange_live_close_widget  (show/hide widget popups)
+   ├──► orange_live_undo / orange_live_redo                 (step canvas Undo/Redo stack)
+   └──► orange_live_detach  (desktop stays open)  OR  orange_live_close_app (quit window)
+```
+
+1. Start an interactive window directly from the terminal with `orange-live` (`python -m orange_mcp.live_bridge`), or ask the AI client to open one with `orange_live_launch(attach=True)`. If you already built a workflow in embedded mode, `transfer_current_workflow=True` saves a handoff `.ows` file and opens it inside the visible window automatically.
+2. When multiple windows are open, `orange_live_list_instances` checks active processes and `~/.orange-mcp/instances/orange_<pid>.json` lockfiles, pruning stale PIDs before returning live ports and window titles. Call `orange_live_attach(pid_or_port=...)` to bind MCP commands to a specific window.
+3. Because [`SchemeSession`](src/orange_mcp/scheme_session.py) operates through `CanvasMainWindow.current_document()` (`SchemeEditWidget`) and runs `_sync_node_map()` on each call, any node you drag or wire by hand is immediately visible to `orange_get_workflow_graph`, and every `orange_add_node`, `orange_remove_node`, `orange_connect_nodes`, or `orange_disconnect_nodes` call goes onto Orange's native `QUndoStack` (`orange_live_undo` / `orange_live_redo`).
+4. Double-click equivalents are also exposed: `orange_live_open_widget` brings a widget's live Qt popup onto the screen (`widget.show()`, `raise_()`, `activateWindow()`), while `orange_live_close_widget` hides it without deleting the node.
+5. Closing the MCP client triggers `shutdown_local()`, leaving detached Orange Desktop windows running safely on screen until you either close them manually or call `orange_live_close_app`.
+
 ### Walkthrough: Chaining Calls in One Session
 
 Here is how those calls flow together when an MCP client builds an analysis from a raw CSV file (`mini.csv`) without touching the desktop UI:
@@ -198,6 +226,16 @@ See [`configs/antigravity-mcp-config.example.json`](configs/antigravity-mcp-conf
 }
 ```
 
+### Interactive Desktop Window (`orange-live`)
+
+Launch a standalone Orange Desktop window pre-loaded with the authenticated MCP bridge so any MCP session can discover and attach to it:
+
+```powershell
+.venv\Scripts\orange-live.exe
+# Or:
+.venv\Scripts\python.exe -m orange_mcp.live_bridge
+```
+
 ### Streamable HTTP
 
 ```bash
@@ -206,13 +244,28 @@ orange-mcp --transport streamable-http --host 127.0.0.1 --port 8000
 
 ---
 
-## Complete Tool Reference (`37` Tools)
+## Complete Tool Reference (`47` Tools)
+
+### Live Orange Desktop Window Control (`10`)
+
+| Tool | Key Arguments | Purpose |
+| :--- | :--- | :--- |
+| `orange_live_list_instances` | none | Discover all running live Orange Desktop windows hosting an MCP bridge |
+| `orange_live_launch` | `ows_path`, `attach=True`, `transfer_current_workflow=True`, `show_welcome=False`, `wait_timeout=90.0` | Launch a visible Orange Desktop GUI window and automatically attach MCP control to it |
+| `orange_live_attach` | `pid_or_port` | Attach MCP workflow tools into an already-open live Orange Desktop window |
+| `orange_live_detach` | none | Detach from the live Orange Desktop window without closing it |
+| `orange_live_bring_to_front` | none | Raise and focus the attached live Orange Desktop window on screen |
+| `orange_live_open_widget` | `node_id_or_title`, `width`, `height` | Open and focus a widget's interactive GUI window (same as double-clicking on canvas) |
+| `orange_live_close_widget` | `node_id_or_title` | Hide a widget's interactive GUI window without removing the node from the workflow |
+| `orange_live_undo` | none | Trigger Undo on the attached live Orange Desktop canvas stack |
+| `orange_live_redo` | none | Trigger Redo on the attached live Orange Desktop canvas stack |
+| `orange_live_close_app` | none | Close the attached live Orange Desktop application window cleanly and detach |
 
 ### Catalog, Datasets, and Add-ons (`8`)
 
 | Tool | Key Arguments | Purpose |
 | :--- | :--- | :--- |
-| `orange_environment_info` | none | Return Python, Qt, Orange3, all installed add-on versions, and active workflow counts |
+| `orange_environment_info` | none | Return Python, Qt, Orange3, all installed add-on versions, and active/live workflow metadata |
 | `orange_list_categories` | `refresh_registry=False` | List every widget category and widget count in the live registry |
 | `orange_search_widgets` | `query`, `category`, `input_type`, `output_type`, `limit=80` | Filter registered widgets by keyword, category, or channel data types |
 | `orange_describe_widget` | `widget_name_or_qname`, `include_settings_schema=True`, `include_source=False` | Return typed inputs/outputs, `SettingsHandler` keys, plot writers, docstring, and source path |
@@ -242,7 +295,7 @@ orange-mcp --transport streamable-http --host 127.0.0.1 --port 8000
 | `orange_disconnect_nodes` | `source_node`, `target_node`, `source_channel`, `target_channel` | Remove matching links between two nodes |
 | `orange_inspect_widget_controls` | `node_id_or_title` | List live settings, `widget.controls`, Qt widget options/bounds, buttons, and plot writers |
 | `orange_configure_widget` | `node_id_or_title`, `settings`, `python_script`, `button_text`, `trigger_commit=True`, `wait_timeout=60.0` | Update settings, file paths, or scripts live, click named buttons, and commit downstream |
-| `orange_close_workflow` | none | Close the active workflow and release Qt windows |
+| `orange_close_workflow` | none | Clear the active workflow (keeps an attached live Orange Desktop window open on a blank canvas) |
 
 ### Signals, Tabular Reads, Native Reports, and Visual Export (`11`)
 
@@ -279,17 +332,20 @@ orange-mcp/
 ├── configs/
 │   └── antigravity-mcp-config.example.json
 ├── src/orange_mcp/
-│   ├── __init__.py          # Package version (0.2.0)
+│   ├── __init__.py          # Package version (0.3.0)
 │   ├── __main__.py          # Entry point for `python -m orange_mcp`
 │   ├── _helpers.py          # JSON sanitization, filename helper, Table loaders
 │   ├── catalog.py           # Widget registry queries, datasets, official add-on manager
 │   ├── core_engine.py       # Headless Orange.data, preprocess, clustering, evaluation, scripting
+│   ├── live_bridge.py       # `orange-live` MainWindow launcher, lockfiles & Bearer HTTP JSON-RPC bridge
 │   ├── ows.py               # Safe static .ows XML inspection (pickletools) & path patching
-│   ├── runtime.py           # Main-thread QApplication, WidgetsScheme studio & high-DPI capture
+│   ├── runtime.py           # Embedded Qt host, `_dispatch()` live-bridge router & shutdown lifecycle
+│   ├── scheme_session.py    # Shared Qt workflow session for embedded WidgetsScheme and MainWindow
 │   ├── widget_introspect.py # Settings, Qt controls, signal inspection, OWReport & graph_writers
-│   └── server.py            # FastMCP/MCPServer tool registration + stdio/HTTP runner
+│   └── server.py            # FastMCP/MCPServer tool registration (47 tools) + stdio/HTTP runner
 ├── tests/
 │   ├── test_core_engine.py  # Dataset fetch, preprocessing, clustering, ML eval, script & add-ons
+│   ├── test_live_desktop.py # Live Desktop launch, attach, popups, undo/redo, capture & clean quit
 │   ├── test_mcp_live.py     # Full stdio client round-trip + studio build, SVG, report & .ows save
 │   └── test_ows.py          # Static XML inspection, path remapping & RecentPath serialization
 ├── LICENSE
@@ -308,7 +364,7 @@ Run the test suite after installing dependencies:
 pytest -v
 ```
 
-Latest verified test run on Python `3.12.16` with `Orange3==3.41.0` and all `18` official add-ons installed: `11 passed` across [`tests/test_core_engine.py`](tests/test_core_engine.py), [`tests/test_mcp_live.py`](tests/test_mcp_live.py), and [`tests/test_ows.py`](tests/test_ows.py), including live stdio client round-trips that build a `File -> PCA -> Scatter Plot` pipeline from scratch, inspect signals, read paginated tables, export CSV and vector `.svg`, compile an HTML report, and save `.ows`.
+Latest verified test run on Python `3.12.16` with `Orange3==3.41.0` and all `18` official add-ons installed: `12 passed` across [`tests/test_core_engine.py`](tests/test_core_engine.py), [`tests/test_live_desktop.py`](tests/test_live_desktop.py), [`tests/test_mcp_live.py`](tests/test_mcp_live.py), and [`tests/test_ows.py`](tests/test_ows.py), including live stdio client round-trips in both embedded mode and a visible launched Orange Desktop `MainWindow` (node wiring, widget popup open/capture/close, canvas `QUndoStack` undo/redo, detach/re-attach, canvas PNG export, `.ows` saving, and clean shutdown).
 
 Observed behavior when all `18` official add-ons are loaded on Python 3.12:
 - `_textable.widgets.OWTextableTreetagger` inside `Orange3-Textable` fails to import during discovery because its dependency `treetaggerwrapper` calls `configparser.SafeConfigParser` (removed in Python 3.12). `orangecanvas.registry.discovery` logs a warning and skips that widget without interrupting the remaining `20` Textable widgets or other add-ons.
@@ -318,7 +374,7 @@ Observed behavior when all `18` official add-ons are loaded on Python 3.12:
 
 ## Security
 
-`.ows` workflows can contain pickled widget states and `Python Script` (`OWPythonScript`) code blocks. `orange_inspect_ows` parses XML and scans pickle opcodes without calling `pickle.loads()`, so inspect any external `.ows` file and review its `python_scripts` field before loading it with `orange_open_workflow`. Note also that `orange_configure_widget(python_script=...)` and `orange_core_run_python` execute Python directly inside the server process, and `orange_install_addon` installs packages into the active Python environment (`allow_official_only=True` restricts installations to packages listed in `https://orange.biolab.si/addons/list`).
+`.ows` workflows can contain pickled widget states and `Python Script` (`OWPythonScript`) code blocks. `orange_inspect_ows` parses XML and scans pickle opcodes without calling `pickle.loads()`, so inspect any external `.ows` file and review its `python_scripts` field before loading it with `orange_open_workflow`. Note also that `orange_configure_widget(python_script=...)` and `orange_core_run_python` execute Python directly inside the server process (or inside the attached live Orange Desktop process), `orange_install_addon` installs packages into the active Python environment (`allow_official_only=True` restricts installations to packages listed in `https://orange.biolab.si/addons/list`), and the `orange-live` HTTP bridge binds exclusively to `127.0.0.1` with a random per-launch Bearer token (`secrets.token_urlsafe(24)`).
 
 ## License
 

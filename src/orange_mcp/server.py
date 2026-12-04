@@ -1,4 +1,4 @@
-"""MCP server exposing the complete Orange Data Mining platform over stdio or Streamable HTTP."""
+"""MCP server exposing the full Orange Data Mining platform and live Desktop bridge over stdio or HTTP."""
 
 from __future__ import annotations
 
@@ -19,7 +19,8 @@ mcp = MCPServer(
     name="orange-mcp",
     title="Orange Data Mining MCP",
     instructions=(
-        "Full Orange Data Mining MCP server: discover all installed widgets and official add-ons, "
+        "Full Orange Data Mining MCP server with live desktop interaction: launch or attach directly to "
+        "an open Orange Data Mining Desktop window, discover all installed widgets and official add-ons, "
         "fetch built-in/online Orange datasets, build/edit/connect/save `.ows` workflows, inspect and "
         "configure any live Qt widget, read signals/tables, export native HTML reports and SVG/PDF/PNG plots, "
         "and run Orange's headless Python ML/preprocessing/unsupervised engine."
@@ -28,11 +29,90 @@ mcp = MCPServer(
 
 
 # ----------------------------------------------------------------------
+# Live Orange Desktop Interaction Tools (Launch, Attach, Focus, Popups, Undo)
+# ----------------------------------------------------------------------
+@mcp.tool()
+def orange_live_list_instances() -> dict[str, Any]:
+    """Discover all running live Orange Desktop windows hosting an MCP bridge."""
+    return _runtime.live_list_instances()
+
+
+@mcp.tool()
+def orange_live_launch(
+    ows_path: str | None = None,
+    attach: bool = True,
+    transfer_current_workflow: bool = True,
+    show_welcome: bool = False,
+    wait_timeout: float = 90.0,
+) -> dict[str, Any]:
+    """Launch a visible Orange Desktop GUI window and automatically attach MCP control to it."""
+    return _runtime.live_launch(
+        ows_path=ows_path,
+        attach=attach,
+        transfer_current_workflow=transfer_current_workflow,
+        show_welcome=show_welcome,
+        wait_timeout=wait_timeout,
+    )
+
+
+@mcp.tool()
+def orange_live_attach(pid_or_port: int | None = None) -> dict[str, Any]:
+    """Attach MCP workflow tools into an already-open live Orange Desktop window."""
+    return _runtime.live_attach(pid_or_port=pid_or_port)
+
+
+@mcp.tool()
+def orange_live_detach() -> dict[str, Any]:
+    """Detach from the live Orange Desktop window without closing it."""
+    return _runtime.live_detach()
+
+
+@mcp.tool()
+def orange_live_bring_to_front() -> dict[str, Any]:
+    """Raise and focus the attached live Orange Desktop window on screen."""
+    return _runtime.live_bring_to_front()
+
+
+@mcp.tool()
+def orange_live_open_widget(
+    node_id_or_title: str,
+    width: int | None = None,
+    height: int | None = None,
+) -> dict[str, Any]:
+    """Open and focus a widget's interactive GUI window (equivalent to double-clicking it on canvas)."""
+    return _runtime.live_open_widget(node_id_or_title, width=width, height=height)
+
+
+@mcp.tool()
+def orange_live_close_widget(node_id_or_title: str) -> dict[str, Any]:
+    """Hide a widget's interactive GUI window without removing the node from the workflow."""
+    return _runtime.live_close_widget(node_id_or_title)
+
+
+@mcp.tool()
+def orange_live_undo() -> dict[str, Any]:
+    """Trigger Undo on the attached live Orange Desktop canvas stack."""
+    return _runtime.live_undo()
+
+
+@mcp.tool()
+def orange_live_redo() -> dict[str, Any]:
+    """Trigger Redo on the attached live Orange Desktop canvas stack."""
+    return _runtime.live_redo()
+
+
+@mcp.tool()
+def orange_live_close_app() -> dict[str, Any]:
+    """Close the attached live Orange Desktop application window cleanly and detach."""
+    return _runtime.live_close_app()
+
+
+# ----------------------------------------------------------------------
 # Environment, Catalog, Datasets & Add-ons
 # ----------------------------------------------------------------------
 @mcp.tool()
 def orange_environment_info() -> dict[str, Any]:
-    """Return installed Python, Orange3, Qt, all add-ons, and active workflow metadata."""
+    """Return installed Python, Orange3, Qt, all add-ons, and active/live workflow metadata."""
     return _runtime.environment_info()
 
 
@@ -156,7 +236,7 @@ def orange_prepare_ows(
 
 
 # ----------------------------------------------------------------------
-# Live Workflow Studio (Create, Open, Build, Wire, Configure, Save)
+# Workflow Studio & Controls (routes seamlessly to attached Live Desktop or local Qt)
 # ----------------------------------------------------------------------
 @mcp.tool()
 def orange_create_workflow(
@@ -165,12 +245,7 @@ def orange_create_workflow(
     basedir: str | None = None,
 ) -> dict[str, Any]:
     """Create a brand-new empty Orange workflow ready for adding widgets and links."""
-    return _runtime.run_on_qt(
-        _runtime.create_workflow,
-        title=title,
-        description=description,
-        basedir=basedir,
-    )
+    return _runtime.create_workflow(title=title, description=description, basedir=basedir)
 
 
 @mcp.tool()
@@ -181,8 +256,7 @@ def orange_open_workflow(
     auto_commit_manual_nodes: bool = True,
 ) -> dict[str, Any]:
     """Load and execute an `.ows` workflow inside Orange Canvas and wait for all widgets to settle."""
-    return _runtime.run_on_qt(
-        _runtime.open_workflow,
+    return _runtime.open_workflow(
         ows_path,
         basedir=basedir,
         wait_timeout=wait_timeout,
@@ -193,13 +267,13 @@ def orange_open_workflow(
 @mcp.tool()
 def orange_save_workflow(output_path: str, pretty: bool = True) -> dict[str, Any]:
     """Serialize the active workflow (including live widget settings and node positions) to `.ows`."""
-    return _runtime.run_on_qt(_runtime.save_workflow, output_path, pretty=pretty)
+    return _runtime.save_workflow(output_path, pretty=pretty)
 
 
 @mcp.tool()
 def orange_get_workflow_graph() -> dict[str, Any]:
     """Return full live graph topology, channels, positions, and execution status."""
-    return _runtime.run_on_qt(_runtime.get_workflow_graph)
+    return _runtime.get_workflow_graph()
 
 
 @mcp.tool()
@@ -212,8 +286,7 @@ def orange_add_node(
     wait_timeout: float = 45.0,
 ) -> dict[str, Any]:
     """Instantiate any widget from the Orange catalog onto the active workflow canvas."""
-    return _runtime.run_on_qt(
-        _runtime.add_node,
+    return _runtime.add_node(
         widget_name_or_qname,
         title=title,
         position=position,
@@ -226,7 +299,7 @@ def orange_add_node(
 @mcp.tool()
 def orange_remove_node(node_id_or_title: str) -> dict[str, Any]:
     """Remove a widget node and all attached links from the active workflow."""
-    return _runtime.run_on_qt(_runtime.remove_node, node_id_or_title)
+    return _runtime.remove_node(node_id_or_title)
 
 
 @mcp.tool()
@@ -238,8 +311,7 @@ def orange_connect_nodes(
     wait_timeout: float = 60.0,
 ) -> dict[str, Any]:
     """Connect two workflow nodes (auto-matching compatible channels when omitted) and propagate signals."""
-    return _runtime.run_on_qt(
-        _runtime.connect_nodes,
+    return _runtime.connect_nodes(
         source_node,
         target_node,
         source_channel=source_channel,
@@ -256,8 +328,7 @@ def orange_disconnect_nodes(
     target_channel: str | None = None,
 ) -> dict[str, Any]:
     """Remove link(s) between two workflow nodes."""
-    return _runtime.run_on_qt(
-        _runtime.disconnect_nodes,
+    return _runtime.disconnect_nodes(
         source_node,
         target_node,
         source_channel=source_channel,
@@ -268,7 +339,7 @@ def orange_disconnect_nodes(
 @mcp.tool()
 def orange_inspect_widget_controls(node_id_or_title: str) -> dict[str, Any]:
     """Introspect all live settings, Qt controls, action buttons, and plot writers on a widget."""
-    return _runtime.run_on_qt(_runtime.inspect_widget_controls, node_id_or_title)
+    return _runtime.inspect_widget_controls(node_id_or_title)
 
 
 @mcp.tool()
@@ -281,8 +352,7 @@ def orange_configure_widget(
     wait_timeout: float = 60.0,
 ) -> dict[str, Any]:
     """Configure any widget setting, file path, Python Script code, or UI button live and commit."""
-    return _runtime.run_on_qt(
-        _runtime.configure_widget,
+    return _runtime.configure_widget(
         node_id_or_title,
         settings=settings,
         python_script=python_script,
@@ -294,8 +364,8 @@ def orange_configure_widget(
 
 @mcp.tool()
 def orange_close_workflow() -> dict[str, Any]:
-    """Close the currently open workflow and release its Qt windows."""
-    return _runtime.run_on_qt(_runtime.close_workflow)
+    """Clear/close the active workflow (keeps attached live Orange Desktop window open on a blank canvas)."""
+    return _runtime.close_workflow()
 
 
 # ----------------------------------------------------------------------
@@ -304,19 +374,19 @@ def orange_close_workflow() -> dict[str, Any]:
 @mcp.tool()
 def orange_list_widgets() -> dict[str, Any]:
     """List all widgets in the active Orange workflow with their execution messages."""
-    return _runtime.run_on_qt(_runtime.list_widgets)
+    return _runtime.list_widgets()
 
 
 @mcp.tool()
 def orange_get_widget_summary(node_id_or_title: str, sample_rows: int = 5) -> dict[str, Any]:
     """Extract structured metrics, tables, confusion matrices, or native report summaries from any widget."""
-    return _runtime.run_on_qt(_runtime.get_widget_summary, node_id_or_title, sample_rows=sample_rows)
+    return _runtime.get_widget_summary(node_id_or_title, sample_rows=sample_rows)
 
 
 @mcp.tool()
 def orange_inspect_widget_signals(node_id_or_title: str) -> dict[str, Any]:
     """Inspect active incoming/outgoing signal payloads on all links connected to a node."""
-    return _runtime.run_on_qt(_runtime.inspect_widget_signals, node_id_or_title)
+    return _runtime.inspect_widget_signals(node_id_or_title)
 
 
 @mcp.tool()
@@ -329,8 +399,7 @@ def orange_read_widget_table(
     direction: str = "output",
 ) -> dict[str, Any]:
     """Read paginated rows from any widget's live output or input ``Table`` / ``Corpus``."""
-    return _runtime.run_on_qt(
-        _runtime.read_widget_table,
+    return _runtime.read_widget_table(
         node_id_or_title,
         channel=channel,
         offset=offset,
@@ -347,8 +416,7 @@ def orange_export_widget_data(
     channel: str | None = None,
 ) -> dict[str, Any]:
     """Export a widget's live ``Table``/``Corpus`` (.tab/.csv/.xlsx), ``DistMatrix`` (.dst), or ``Model`` (.pkcls)."""
-    return _runtime.run_on_qt(
-        _runtime.export_widget_data,
+    return _runtime.export_widget_data(
         node_id_or_title,
         output_path,
         channel=channel,
@@ -361,11 +429,7 @@ def orange_get_widget_report(
     save_html_path: str | None = None,
 ) -> dict[str, Any]:
     """Generate Orange's native HTML report (``create_report_html``) for any widget."""
-    return _runtime.run_on_qt(
-        _runtime.get_widget_report,
-        node_id_or_title,
-        save_html_path=save_html_path,
-    )
+    return _runtime.get_widget_report(node_id_or_title, save_html_path=save_html_path)
 
 
 @mcp.tool()
@@ -375,8 +439,7 @@ def orange_build_workflow_report(
     include_canvas: bool = True,
 ) -> dict[str, Any]:
     """Compile a multi-widget native Orange HTML report including the workflow diagram."""
-    return _runtime.run_on_qt(
-        _runtime.build_workflow_report,
+    return _runtime.build_workflow_report(
         output_html_path,
         node_ids=node_ids,
         include_canvas=include_canvas,
@@ -392,8 +455,7 @@ def orange_export_widget_plot(
     height: int = 700,
 ) -> dict[str, Any]:
     """Export any visualization widget via Orange's native ``graph_writers`` (SVG/PDF/PNG/Matplotlib) or Qt."""
-    return _runtime.run_on_qt(
-        _runtime.export_widget_plot,
+    return _runtime.export_widget_plot(
         node_id_or_title,
         output_path,
         fmt=fmt,
@@ -409,8 +471,7 @@ def orange_capture_canvas(
     clear_selection: bool = True,
 ) -> dict[str, Any]:
     """Render the active Orange workflow canvas diagram to a high-DPI PNG image."""
-    return _runtime.run_on_qt(
-        _runtime.capture_canvas,
+    return _runtime.capture_canvas(
         output_path,
         scale=scale,
         clear_selection=clear_selection,
@@ -428,8 +489,7 @@ def orange_capture_widget(
     learner_index: int | None = None,
 ) -> dict[str, Any]:
     """Capture a crisp PNG screenshot of a specific Orange widget's live GUI."""
-    return _runtime.run_on_qt(
-        _runtime.capture_widget,
+    return _runtime.capture_widget(
         node_id_or_title,
         output_path,
         width=width,
@@ -449,8 +509,7 @@ def orange_capture_all_widgets(
     height: int = 700,
 ) -> dict[str, Any]:
     """Batch-capture the Orange workflow canvas and multiple widgets into ``output_dir``."""
-    return _runtime.run_on_qt(
-        _runtime.capture_all_widgets,
+    return _runtime.capture_all_widgets(
         output_dir,
         include_canvas=include_canvas,
         node_ids=node_ids,
@@ -560,8 +619,6 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--port", type=int, default=8000, help="HTTP port (for streamable-http)")
     args = parser.parse_args(argv)
 
-    # Keep QApplication on the main thread (required for PyQt5/QtWebEngine on Windows)
-    # while the MCP transport loop runs on a background worker thread.
     app = _runtime.ensure_qt()
     errors: list[BaseException] = []
 
@@ -580,7 +637,7 @@ def main(argv: list[str] | None = None) -> None:
             errors.append(exc)
         finally:
             try:
-                _runtime.run_on_qt(_runtime.close_workflow)
+                _runtime.shutdown_local()
             except Exception:
                 pass
             _runtime.quit_qt()

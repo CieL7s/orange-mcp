@@ -2,22 +2,23 @@
 
 Baca dokumentasi ini dalam [Bahasa Indonesia](README.id.md) atau [English](README.md).
 
-`orange-mcp` mengubah aplikasi [Orange Data Mining](https://orangedatamining.com/) ([biolab/orange3](https://github.com/biolab/orange3)) menjadi server Model Context Protocol (MCP) dengan `37` tool yang bisa dipanggil melalui `stdio` maupun Streamable HTTP.
+`orange-mcp` mengubah aplikasi [Orange Data Mining](https://orangedatamining.com/) ([biolab/orange3](https://github.com/biolab/orange3)) menjadi server Model Context Protocol (MCP) dengan `47` tool yang bisa dipanggil melalui `stdio` maupun Streamable HTTP, sekaligus terhubung dua arah secara langsung ke jendela aplikasi Orange Desktop yang terbuka di layar (`orange-live`).
 
-Di penggunaan sehari-hari, workflow Orange dijalankan lewat jendela desktop dan klik mouse. Akibatnya, agen AI atau skrip otomasi tidak bisa mengaudit file `.ows` yang berisi pickle tanpa risiko eksekusi, merangkai widget dari nol, mengubah kontrol Qt di dalam widget, membaca data pada kabel sinyal antar-node, atau mengambil screenshot `Corpus Viewer` yang dirender Chromium tanpa menulis kode penghubung berulang kali. `orange-mcp` membongkar keseluruhan ekosistem Orange lewat satu antarmuka MCP: audit `.ows` secara statis, penjelajahan katalog widget core beserta seluruh add-on resmi, penyusunan workflow programatik, pengaturan kontrol widget secara langsung, pembacaan payload sinyal, pembuatan laporan HTML bawaan Orange, ekspor grafik vektor, screenshot DPI tinggi, dan eksekusi mesin Python `Orange.*` secara headless.
+Di penggunaan sehari-hari, workflow Orange dijalankan lewat jendela desktop dan klik mouse. Akibatnya, agen AI atau skrip otomasi tidak bisa mengaudit file `.ows` yang berisi pickle tanpa risiko eksekusi, merangkai widget dari nol, berkolaborasi langsung di jendela desktop Orange bersama pengguna, mengubah kontrol Qt di dalam widget, membaca data pada kabel sinyal antar-node, atau mengambil screenshot `Corpus Viewer` yang dirender Chromium tanpa menulis kode penghubung berulang kali. `orange-mcp` membongkar keseluruhan platform Orange baik secara headless maupun live GUI lewat satu antarmuka MCP: audit `.ows` secara statis, penjelajahan katalog widget core beserta seluruh add-on resmi, attachment live desktop dengan riwayat Undo/Redo bersama, penyusunan workflow programatik, pengaturan kontrol widget secara langsung, pembacaan payload sinyal, pembuatan laporan HTML bawaan Orange, ekspor grafik vektor, screenshot DPI tinggi, dan eksekusi mesin Python `Orange.*`.
 
 ---
 
-## Mengapa Arsitektur Server Dipisah Dua Thread
+## Mengapa Arsitektur Server Dipisah Dua Thread dan Dijembatani ke Live GUI
 
 Di Windows, PyQt5 dan `QtWebEngineWidgets` mewajibkan `QApplication` berjalan pada main thread OS, dan atribut `Qt.AA_ShareOpenGLContexts` harus dipasang sebelum `QApplication` dibuat. Di sisi lain, SDK MCP Python (`mcp>=2.0.0`) menjalankan event loop asinkron menggunakan `anyio`.
 
-Jika main thread diblokir oleh event loop jaringan/stdio, event paint Qt, loading WebEngine, dan antrean sinyal `WidgetsSignalManager` di Orange akan berhenti. Karena itu [`server.py`](src/orange_mcp/server.py) membalik pola server biasa:
+Jika main thread diblokir oleh event loop jaringan/stdio, event paint Qt, loading WebEngine, dan antrean sinyal `WidgetsSignalManager` di Orange akan berhenti. Karena itu [`server.py`](src/orange_mcp/server.py) membalik pola server biasa dan [`live_bridge.py`](src/orange_mcp/live_bridge.py) menyediakan jembatan HTTP terautentikasi ke jendela desktop Orange:
 
 1. `main()` menginisialisasi `QApplication` di main thread lalu menjalankan `app.exec_()`.
 2. Sebuah daemon thread terpisah (`orange-mcp-transport`) menjalankan `anyio.run(mcp.run_stdio_async)` atau `mcp.run_streamable_http_async(...)`.
 3. Operasi Python murni (`ows.py`, daftar dataset/add-on di `catalog.py`, serta `core_engine.py`) langsung dijalankan tanpa menunggu Qt.
-4. Setiap operasi registry, canvas, kontrol widget, laporan HTML, atau screenshot dikirim lewat `_runtime.run_on_qt(...)` menggunakan sinyal `Qt.QueuedConnection` ke main thread dan menunggu hasilnya melalui `concurrent.futures.Future`.
+4. Dalam mode embedded, setiap operasi canvas, kontrol widget, laporan HTML, atau screenshot dikirim lewat `_runtime.run_on_qt(...)` (`Qt.QueuedConnection` + `Future`) menuju [`SchemeSession`](src/orange_mcp/scheme_session.py).
+5. Saat terhubung ke jendela Orange Desktop yang terbuka (`orange-live` / `python -m orange_mcp.live_bridge`), `_runtime._dispatch()` meneruskan perintah workflow, kontrol widget, sinyal, Undo/Redo, popup widget, dan capture melalui HTTP JSON-RPC localhost (`127.0.0.1:<port>/rpc`, token Bearer, penemuan instance di `~/.orange-mcp/instances/orange_<pid>.json`) ke `BridgeOMain`, lalu mengeksekusinya di main Qt thread milik `MainWindow`.
 
 ```text
 MCP Client (Antigravity / Claude Desktop / Cursor / Skrip Python)
@@ -31,21 +32,25 @@ orange_mcp.server (Worker Thread / anyio)
    │     ├── catalog.py      -> dataset bawaan/remote & daftar resmi add-on biolab
    │     └── core_engine.py  -> Orange.data, preprocess, distance, clustering, ML evaluation
    │
-   └── Jalur Qt Main Thread (Qt.QueuedConnection + Future)
-         ▼
-   orange_mcp.runtime (Main Thread QApplication + QtWebEngine)
-         ├── QtWidgetRegistry        (286 widget di 25 kategori saat 18 add-on terpasang)
-         ├── WidgetsScheme           (tambah/hapus node, auto-link channel, simpan .ows)
-         ├── WidgetsSignalManager    (tunggu idle, bongkar LazyValue, paginasi Table)
-         ├── widget_introspect.py    (settingsHandler, kontrol CallFront, OWReport, graph_writers)
-         └── SchemeEditWidget / Qt   (render canvas PNG 2x & capture sinkron WebEngine)
+   └── Router Dispatch Qt (OrangeRuntime._dispatch)
+         │
+         ├── Mode Embedded (Qt.QueuedConnection -> SchemeSession lokal)
+         │     └── WidgetsScheme headless + WidgetsSignalManager + Qt/WebEngine offscreen
+         │
+         └── Mode Live Desktop (Bearer HTTP JSON-RPC -> 127.0.0.1:<port>/rpc)
+               ▼
+         orange-live (Proses Orange.canvas.mainwindow.MainWindow terpisah)
+               ├── Lockfile Penemuan   (~/.orange-mcp/instances/orange_<pid>.json)
+               ├── SchemeEditWidget     (QUndoStack bersama + sinkronisasi node mouse & MCP)
+               ├── Popup Widget Hidup   (ekivalen klik ganda lewat orange_live_open_widget)
+               └── Sinyal/Plot/Capture  (membaca & mengekspor workflow yang tampil di layar)
 ```
 
 ---
 
 ## Alur Kerja Lengkap (Dari Awal Sampai Output)
 
-Supaya jelas bagaimana seluruh tool bekerja sebagai satu rangkaian, bagian ini mengikuti lima alur penggunaan nyata di dalam `orange-mcp`.
+Supaya jelas bagaimana seluruh tool bekerja sebagai satu rangkaian, bagian ini mengikuti enam alur penggunaan nyata di dalam `orange-mcp`.
 
 ### Alur 1: Mengaudit, Memperbaiki Path, dan Menjalankan File `.ows` yang Sudah Ada
 
@@ -70,7 +75,7 @@ orange_open_workflow
 3. Panggil `orange_open_workflow(ows_path, basedir=..., wait_timeout=90.0)` untuk membangun `WidgetsScheme` hidup, menunggu `signal_manager.is_pending()` dan `processingState` seluruh widget selesai, serta otomatis menekan `apply()` pada node yang sebelumnya berstatus `autocommit=False`.
 4. Ambil hasil terstruktur melalui `orange_get_widget_summary` (mendukung ekstraksi khusus `Corpus Viewer`, `Corpus`, `Preprocess Text`, `Data Table`, `Bag of Words`, `File`, `Python Script`, `Distributions`, `Test and Score`, `Confusion Matrix`, `Predictions`, serta fallback generik untuk widget lain) atau tangkap tampilan aslinya dengan `orange_capture_canvas` dan `orange_capture_widget`. Saat memotret `Corpus Viewer`, runtime menunggu event `QWebEngineView.loadFinished` lebih dulu agar panel token Chromium tidak kosong, lalu menyembunyikan banner tip `MessageOverlayWidget` setelah jendela ditampilkan.
 
-### Alur 2: Membongkar Katalog Widget, Dataset, dan Ekosistem Add-on
+### Alur 2: Membongkar Katalog Widget, Dataset, dan Koleksi Add-on
 
 Kemampuan Orange tidak berhenti di core `Orange3`. `orange-mcp` membaca langsung `QtWidgetRegistry`, direktori dataset bawaan Orange, repositori online `datasets.biolab.si`, dan daftar resmi `https://orange.biolab.si/addons/list`:
 
@@ -132,6 +137,29 @@ Untuk pemeriksaan statistik cepat, preprocessing tabel, clustering, reduksi dime
 3. `orange_core_unsupervised`: menjalankan proyeksi (`pca`, `tsne`, `mds`, `isomap`, `lda`, `truncated_svd`, `sparse_pca`), clustering (`kmeans`, `dbscan`, `hierarchical`, `louvain` lengkap dengan jumlah anggota klaster dan skor silhouette), atau perhitungan matriks jarak (`euclidean`, `manhattan`, `cosine`, `pearson`, `spearman`, `jaccard`, `hamming`, `mahalanobis`).
 4. `orange_core_evaluate_models`: melatih dan menguji daftar model dari `Orange.modelling`, `Orange.classification`, dan `Orange.regression` memakai `CrossValidation`, `ShuffleSplit`, `LeaveOneOut`, `TestOnTrainingData`, atau `TestOnTestData`, lalu mengembalikan skor klasifikasi (`CA`, `AUC`, `F1`, `Prec`, `Recall`, `MCC`, `LogLoss`) atau regresi (`MSE`, `RMSE`, `MAE`, `R2`, `SMAPE`).
 5. `orange_core_run_python`: mengeksekusi potongan kode Python dengan `Orange`, `Table`, `Domain`, `np`, dan dataset `data` yang sudah disiapkan, lalu menangkap `stdout`, nilai `result` yang aman untuk JSON, serta ringkasan tabel `out_data`.
+
+### Alur 6: Berinteraksi Langsung ke Jendela Aplikasi Orange Desktop (`orange_live_*`)
+
+Alih-alih bekerja di balik layar saja, client MCP dapat meluncurkan atau menyambungkan diri ke jendela Orange Data Mining Desktop asli sehingga pengguna dan AI mengedit workflow yang sama secara langsung:
+
+```text
+CLI orange-live  ATAU  orange_live_launch
+   │  (membuka Orange.canvas MainWindow + server JSON-RPC Bearer di localhost)
+   ▼
+orange_live_list_instances ──► orange_live_attach
+   │  (mengalihkan add_node, connect_nodes, configure_widget, capture_* ke MainWindow)
+   ├──► Edit canvas pakai mouse  <──►  Edit lewat SchemeEditWidget MCP
+   │      (peta node tersinkron dinamis; berbagi satu QUndoStack)
+   ├──► orange_live_open_widget / orange_live_close_widget  (buka/sembunyikan popup widget)
+   ├──► orange_live_undo / orange_live_redo                 (Undo/Redo langsung di canvas)
+   └──► orange_live_detach  (jendela tetap hidup)  ATAU  orange_live_close_app (tutup aplikasi)
+```
+
+1. Jalankan jendela interaktif dari terminal lewat `orange-live` (`python -m orange_mcp.live_bridge`), atau minta agen AI membukanya dengan `orange_live_launch(attach=True)`. Jika Anda sudah menyusun workflow di mode embedded, `transfer_current_workflow=True` otomatis membuat file handoff `.ows` dan membukanya di jendela desktop tersebut.
+2. Saat ada beberapa jendela terbuka, `orange_live_list_instances` mengecek proses yang aktif serta lockfile `~/.orange-mcp/instances/orange_<pid>.json`, lalu menghapus entry PID lama yang sudah mati sebelum menampilkan port dan judul jendela yang masih berjalan. Gunakan `orange_live_attach(pid_or_port=...)` untuk mengarahkan MCP ke jendela tertentu.
+3. Karena [`SchemeSession`](src/orange_mcp/scheme_session.py) bekerja melalui `CanvasMainWindow.current_document()` (`SchemeEditWidget`) dan menjalankan `_sync_node_map()` pada setiap pemanggilan, widget yang Anda geser atau hubungkan secara manual langsung terbaca di `orange_get_workflow_graph`, sementara setiap `orange_add_node`, `orange_remove_node`, `orange_connect_nodes`, dan `orange_disconnect_nodes` masuk ke `QUndoStack` asli Orange (`orange_live_undo` / `orange_live_redo`).
+4. Perilaku klik ganda juga tersedia lewat MCP: `orange_live_open_widget` menampilkan jendela popup Qt milik suatu widget di layar (`widget.show()`, `raise_()`, `activateWindow()`), dan `orange_live_close_widget` menyembunyikannya lagi tanpa menghapus node.
+5. Menutup client MCP memanggil `shutdown_local()` sehingga jendela Orange Desktop yang terbuka tetap bertahan di layar untuk diedit secara manual hingga Anda menutupnya sendiri atau memanggil `orange_live_close_app`.
 
 ### Contoh Alur Nyata dalam Satu Sesi
 
@@ -198,6 +226,16 @@ Lihat contoh di [`configs/antigravity-mcp-config.example.json`](configs/antigrav
 }
 ```
 
+### Jendela Desktop Interaktif (`orange-live`)
+
+Buka jendela Orange Desktop mandiri yang sudah membawa jembatan MCP terautentikasi agar client MCP apa pun bisa menemukannya dan langsung terhubung:
+
+```powershell
+.venv\Scripts\orange-live.exe
+# Atau:
+.venv\Scripts\python.exe -m orange_mcp.live_bridge
+```
+
 ### Streamable HTTP
 
 ```bash
@@ -206,13 +244,28 @@ orange-mcp --transport streamable-http --host 127.0.0.1 --port 8000
 
 ---
 
-## Daftar Lengkap `37` Tool MCP
+## Daftar Lengkap `47` Tool MCP
+
+### Kontrol Jendela Live Orange Desktop (`10`)
+
+| Tool | Parameter Utama | Fungsi |
+| :--- | :--- | :--- |
+| `orange_live_list_instances` | tidak ada | Menemukan seluruh jendela live Orange Desktop yang menjalankan jembatan MCP |
+| `orange_live_launch` | `ows_path`, `attach=True`, `transfer_current_workflow=True`, `show_welcome=False`, `wait_timeout=90.0` | Membuka jendela GUI Orange Desktop yang terlihat di layar dan menyambungkan kontrol MCP |
+| `orange_live_attach` | `pid_or_port` | Menyambungkan seluruh tool workflow MCP ke jendela Orange Desktop yang sudah berjalan |
+| `orange_live_detach` | tidak ada | Melepas kontrol MCP dari jendela desktop tanpa menutup aplikasinya |
+| `orange_live_bring_to_front` | tidak ada | Mengangkat dan memfokuskan jendela live Orange Desktop ke depan layar |
+| `orange_live_open_widget` | `node_id_or_title`, `width`, `height` | Membuka dan memfokuskan jendela GUI widget secara langsung (setara klik ganda) |
+| `orange_live_close_widget` | `node_id_or_title` | Menyembunyikan jendela popup widget tanpa menghapus node dari workflow |
+| `orange_live_undo` | tidak ada | Menjalankan Undo pada stack canvas milik jendela live Orange Desktop |
+| `orange_live_redo` | tidak ada | Menjalankan Redo pada stack canvas milik jendela live Orange Desktop |
+| `orange_live_close_app` | tidak ada | Menutup aplikasi live Orange Desktop secara bersih lalu melepas koneksi |
 
 ### Katalog, Dataset, dan Add-on (`8`)
 
 | Tool | Parameter Utama | Fungsi |
 | :--- | :--- | :--- |
-| `orange_environment_info` | tidak ada | Mengecek versi Python, Qt, Orange3, seluruh add-on terpasang, dan status workflow aktif |
+| `orange_environment_info` | tidak ada | Mengecek versi Python, Qt, Orange3, seluruh add-on terpasang, dan metadata workflow aktif/live |
 | `orange_list_categories` | `refresh_registry=False` | Melihat daftar kategori dan jumlah widget di registry Orange |
 | `orange_search_widgets` | `query`, `category`, `input_type`, `output_type`, `limit=80` | Mencari widget berdasarkan kata kunci, kategori, atau tipe sinyal input/output |
 | `orange_describe_widget` | `widget_name_or_qname`, `include_settings_schema=True`, `include_source=False` | Membongkar channel input/output, skema `SettingsHandler`, plot writer, docstring, dan path sumber |
@@ -242,7 +295,7 @@ orange-mcp --transport streamable-http --host 127.0.0.1 --port 8000
 | `orange_disconnect_nodes` | `source_node`, `target_node`, `source_channel`, `target_channel` | Memutus link antara dua node |
 | `orange_inspect_widget_controls` | `node_id_or_title` | Membaca nilai setting hidup, `widget.controls`, pilihan combo/slider/tombol Qt, dan plot writer |
 | `orange_configure_widget` | `node_id_or_title`, `settings`, `python_script`, `button_text`, `trigger_commit=True`, `wait_timeout=60.0` | Mengubah parameter, path file, skrip `OWPythonScript`, menekan tombol Qt, dan melakukan commit |
-| `orange_close_workflow` | tidak ada | Menutup workflow aktif dan melepas jendela Qt |
+| `orange_close_workflow` | tidak ada | Mengosongkan workflow aktif (mempertahankan jendela live Orange Desktop tetap terbuka di canvas kosong) |
 
 ### Sinyal, Pembacaan Tabel, Laporan Bawaan, dan Ekspor Visual (`11`)
 
@@ -279,17 +332,20 @@ orange-mcp/
 ├── configs/
 │   └── antigravity-mcp-config.example.json
 ├── src/orange_mcp/
-│   ├── __init__.py          # Versi paket (0.2.0)
+│   ├── __init__.py          # Versi paket (0.3.0)
 │   ├── __main__.py          # Entry point untuk `python -m orange_mcp`
 │   ├── _helpers.py          # Helper sanitasi JSON, nama file aman, dan loader Table
 │   ├── catalog.py           # Kueri widget registry, dataset, dan pengelola add-on resmi
 │   ├── core_engine.py       # Eksekusi headless Orange.data, preprocess, clustering, evaluasi & skrip
+│   ├── live_bridge.py       # Peluncur MainWindow `orange-live`, lockfile & jembatan Bearer HTTP RPC
 │   ├── ows.py               # Parser XML .ows aman (pickletools) & pembaruan path
-│   ├── runtime.py           # QApplication di main thread, studio WidgetsScheme & capture DPI tinggi
+│   ├── runtime.py           # Host Qt embedded, router `_dispatch()` & lifecycle penutupan stdio
+│   ├── scheme_session.py    # Sesi workflow bersama untuk WidgetsScheme embedded dan MainWindow
 │   ├── widget_introspect.py # Settings, kontrol Qt, inspeksi sinyal, OWReport & graph_writers
-│   └── server.py            # Pendaftaran tool MCP & runner stdio/HTTP
+│   └── server.py            # Pendaftaran 47 tool MCP & runner stdio/HTTP
 ├── tests/
 │   ├── test_core_engine.py  # Uji dataset, preprocessing, clustering, evaluasi ML, skrip & add-on
+│   ├── test_live_desktop.py # Uji peluncuran Live Desktop, attach, popup, undo/redo, capture & tutup
 │   ├── test_mcp_live.py     # Uji round-trip stdio + buat workflow, SVG, laporan HTML & simpan .ows
 │   └── test_ows.py          # Uji inspeksi XML statis, patch path & serialisasi RecentPath
 ├── LICENSE
@@ -308,7 +364,7 @@ Jalankan seluruh pengujian dengan:
 pytest -v
 ```
 
-Hasil uji terakhir pada Python `3.12.16` dengan `Orange3==3.41.0` dan seluruh `18` add-on resmi terpasang: `11 passed` di [`tests/test_core_engine.py`](tests/test_core_engine.py), [`tests/test_mcp_live.py`](tests/test_mcp_live.py), dan [`tests/test_ows.py`](tests/test_ows.py), termasuk round-trip client stdio yang membangun workflow `File -> PCA -> Scatter Plot` dari awal, membaca sinyal dan tabel, mengekspor CSV serta plot vektor `.svg`, menyusun laporan HTML, dan menyimpan `.ows`.
+Hasil uji terakhir pada Python `3.12.16` dengan `Orange3==3.41.0` dan seluruh `18` add-on resmi terpasang: `12 passed` di [`tests/test_core_engine.py`](tests/test_core_engine.py), [`tests/test_live_desktop.py`](tests/test_live_desktop.py), [`tests/test_mcp_live.py`](tests/test_mcp_live.py), dan [`tests/test_ows.py`](tests/test_ows.py), mencakup round-trip client stdio baik dalam mode embedded maupun pada jendela nyata Orange Desktop `MainWindow` (merangkai node, buka/capture/tutup popup widget, undo/redo `QUndoStack` canvas, detach/re-attach, ekspor PNG canvas, simpan `.ows`, serta penutupan bersih).
 
 Dua catatan nyata saat seluruh `18` add-on resmi dijalankan pada Python 3.12:
 - Modul `_textable.widgets.OWTextableTreetagger` di dalam `Orange3-Textable` gagal diimpor saat discovery karena paket `treetaggerwrapper` masih memanggil `configparser.SafeConfigParser` (sudah dihapus di Python 3.12). `orangecanvas.registry.discovery` mencatat peringatan dan melewati widget tersebut tanpa mengganggu `20` widget Textable lainnya maupun add-on lain.
@@ -318,7 +374,7 @@ Dua catatan nyata saat seluruh `18` add-on resmi dijalankan pada Python 3.12:
 
 ## Catatan Keamanan
 
-File `.ows` dapat menyimpan state widget berbentuk pickle dan blok kode `Python Script` (`OWPythonScript`). `orange_inspect_ows` hanya mem-parse XML dan memindai opcode pickle tanpa memanggil `pickle.loads()`, jadi periksa selalu `.ows` eksternal dan daftar `python_scripts` sebelum memuatnya lewat `orange_open_workflow`. Perhatikan juga bahwa `orange_configure_widget(python_script=...)` dan `orange_core_run_python` menjalankan kode Python di dalam proses server, sedangkan `orange_install_addon` memasang paket ke environment Python aktif (`allow_official_only=True` membatasi instalasi ke daftar paket di `https://orange.biolab.si/addons/list`).
+File `.ows` dapat menyimpan state widget berbentuk pickle dan blok kode `Python Script` (`OWPythonScript`). `orange_inspect_ows` hanya mem-parse XML dan memindai opcode pickle tanpa memanggil `pickle.loads()`, jadi periksa selalu `.ows` eksternal dan daftar `python_scripts` sebelum memuatnya lewat `orange_open_workflow`. Perhatikan juga bahwa `orange_configure_widget(python_script=...)` dan `orange_core_run_python` menjalankan kode Python di dalam proses server (atau di dalam proses live Orange Desktop yang sedang terhubung), `orange_install_addon` memasang paket ke environment Python aktif (`allow_official_only=True` membatasi instalasi ke daftar paket di `https://orange.biolab.si/addons/list`), dan jembatan HTTP `orange-live` hanya mendengarkan `127.0.0.1` dengan token Bearer acak per peluncuran (`secrets.token_urlsafe(24)`).
 
 ## Lisensi
 

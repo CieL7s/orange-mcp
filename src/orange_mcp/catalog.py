@@ -83,14 +83,22 @@ def resolve_widget_description(registry: Any, widget_name_or_qname: str) -> Any:
     if len(exact_qname) == 1:
         return exact_qname[0]
 
-    exact_name = [w for w in widgets if w.name.strip().lower() == lower]
+    def _prefer_active(matches: list[Any]) -> list[Any]:
+        if len(matches) <= 1:
+            return matches
+        active = [
+            w for w in matches if not getattr(w, "hidden", False) and ".obsolete." not in w.qualified_name.lower()
+        ]
+        return active or matches
+
+    exact_name = _prefer_active([w for w in widgets if w.name.strip().lower() == lower])
     if len(exact_name) == 1:
         return exact_name[0]
     if len(exact_name) > 1:
         opts = ", ".join(f"{w.name} ({w.qualified_name})" for w in exact_name)
         raise ValueError(f"Multiple widgets match {widget_name_or_qname!r}; use qualified_name: {opts}")
 
-    partial = [w for w in widgets if lower in w.name.lower() or lower in w.qualified_name.lower()]
+    partial = _prefer_active([w for w in widgets if lower in w.name.lower() or lower in w.qualified_name.lower()])
     if len(partial) == 1:
         return partial[0]
     if len(partial) > 1:
