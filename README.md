@@ -1,66 +1,191 @@
 # orange-mcp
 
-A full-platform **Model Context Protocol (MCP)** server for **Orange Data Mining** (`biolab/orange3` & `orangedatamining.com`).  
-Discover every installed widget and add-on, fetch built-in or online Orange datasets, build/edit/wire/configure `.ows` workflows from scratch, inspect live link signals and widget controls, generate Orange native HTML reports, export SVG/PDF/PNG/Matplotlib plots, capture high-DPI widget GUIs, and run headless `Orange.*` Python pipelines.
+Read this documentation in [English](README.md) or [Bahasa Indonesia](README.id.md).
 
-## What It Covers
+`orange-mcp` turns [Orange Data Mining](https://orangedatamining.com/) ([biolab/orange3](https://github.com/biolab/orange3)) into a Model Context Protocol (MCP) server with `37` callable tools over `stdio` or Streamable HTTP.
 
-| Layer | Capabilities |
-| :--- | :--- |
-| **1. Catalog, Datasets & Add-ons** | Dynamically discovers all registered widgets (`286` widgets across `25` categories with all `18` official add-ons installed), typed inputs/outputs, `SettingsHandler` schemas, built-in/cached/remote `datasets.biolab.si` datasets, and `orange.biolab.si/addons/list` add-on management. |
-| **2. Live Workflow Studio** | Creates blank workflows, instantiates any widget on `WidgetsScheme`, auto-matches compatible `Output -> Input` channels via `orangecanvas.scheme.link`, disconnects/removes nodes, configures live widget settings & `Python Script` code, and serializes valid `.ows` files. |
-| **3. Generic Introspection, Signals & Export** | Inspects live link payloads (`Table`, `Corpus`, `DistMatrix`, `Learner`, `Model`, `Results`), paginates tabular rows, exports `.csv`/`.tab`/`.xlsx`/`.dst`/`.pkcls`, generates native Orange `create_report_html()` reports, exports plots via `graph_writers` (`SVG`, `PDF`, `PNG`, Matplotlib `.py`), and captures Qt/`WebEngine` PNG screenshots. |
-| **4. Static `.ows` Security & Patching** | Parses `.ows` XML safely without calling `pickle.loads()`, audits embedded `Python Script` nodes & missing dataset paths, and remaps paths cleanly. |
-| **5. Direct Headless Orange Engine** | Runs `Orange.data`, `Orange.preprocess`, `Orange.distance`, `Orange.clustering`, `Orange.projection`, `Orange.classification`, `Orange.regression`, and `Orange.evaluation` directly in Python when GUI overhead isn't needed. |
+Normally, an Orange workflow lives inside desktop windows driven by mouse clicks. An AI agent or automation script cannot inspect a pickled `.ows` file safely, wire widgets together, adjust live Qt controls, read intermediate signal tables, or grab Chromium-rendered `Corpus Viewer` panes without writing custom glue code every time. `orange-mcp` exposes the full Orange platform through one protocol: static `.ows` security auditing, dynamic registry discovery across core Orange and official add-ons, programmatic workflow authoring, live Qt widget control, signal payload reading, native HTML reports, vector plot export, high-DPI screenshots, and direct headless Python execution.
 
-## Architecture
+---
+
+## Why the Server Is Split Between Two Threads
+
+On Windows, PyQt5 and `QtWebEngineWidgets` require `QApplication` to own the main OS thread, and `Qt.AA_ShareOpenGLContexts` must be set before `QApplication` initializes. Meanwhile, the MCP Python SDK (`mcp>=2.0.0`) runs an `anyio` async transport loop.
+
+Because blocking the main thread prevents Qt paint events, WebEngine loading, and Orange's `WidgetsSignalManager` queue from draining, `orange-mcp` reverses the usual server layout in [`server.py`](src/orange_mcp/server.py):
+
+1. `main()` initializes `QApplication` on the main thread and enters `app.exec_()`.
+2. A background daemon thread (`orange-mcp-transport`) runs `anyio.run(mcp.run_stdio_async)` or `mcp.run_streamable_http_async(...)`.
+3. Pure Python operations (`ows.py`, `catalog` dataset/add-on metadata, and `core_engine.py`) execute immediately without touching Qt.
+4. Any live workflow, registry, control, report, or capture call goes through `_runtime.run_on_qt(...)`, which emits a `Qt.QueuedConnection` signal onto the main thread and waits on a `concurrent.futures.Future`.
 
 ```text
-MCP Client (Antigravity / Claude / Cursor)
-        │  JSON-RPC over stdio or Streamable HTTP
-        ▼
-orange_mcp.server (36 tools on Worker Thread / anyio)
-   ├── pure Python: ows.py · core_engine.py · catalog.py
+MCP Client (Antigravity / Claude Desktop / Cursor / Python Client)
    │
-   └── Qt.QueuedConnection + Future ──▶ Main Thread QApplication
-                                           ├── QtWidgetRegistry (Core + 18 Add-ons)
-                                           ├── WidgetsScheme + WidgetsSignalManager
-                                           ├── SchemeEditWidget (High-DPI Canvas)
-                                           ├── OWWidget controls / settings / reports
-                                           └── graph_writers (SVG/PDF/PNG/.py) & grab()
+   │  JSON-RPC over stdio or Streamable HTTP
+   ▼
+orange_mcp.server (Worker Thread / anyio)
+   │
+   ├── Fast Path (Pure Python, no GUI wait)
+   │     ├── ows.py          -> XML + ast.literal_eval + pickletools opcode audit
+   │     ├── catalog.py      -> built-in & remote datasets, PyPI official add-on feed
+   │     └── core_engine.py  -> Orange.data, preprocess, distance, clustering, ML evaluation
+   │
+   └── Qt Dispatch Path (Qt.QueuedConnection + Future)
+         ▼
+   orange_mcp.runtime (Main Thread QApplication + QtWebEngine)
+         ├── QtWidgetRegistry        (286 widgets across 25 categories with all 18 add-ons)
+         ├── WidgetsScheme           (live node creation, auto-channel linking, .ows saving)
+         ├── WidgetsSignalManager    (idle settling, LazyValue inspection, table pagination)
+         ├── widget_introspect.py    (settingsHandler, CallFront controls, OWReport, graph_writers)
+         └── SchemeEditWidget / Qt   (2x high-DPI canvas PNGs & WebEngine-synced screenshots)
 ```
 
-> **Why `QApplication` stays on the main thread:** On Windows, PyQt5 and `QtWebEngineWidgets` require `QApplication` on the main thread. `orange-mcp` hosts the Qt event loop on the main thread and runs the MCP transport loop in a background thread, dispatching every Qt/workflow call cleanly over `Qt.QueuedConnection`.
+---
+
+## End-to-End Workflows
+
+Rather than treating each tool in isolation, `orange-mcp` is organized around five practical ways you work with Orange.
+
+### Flow 1: Audit, Patch, and Run an Existing `.ows` File Safely
+
+Before executing an `.ows` file downloaded from a colleague or online repository, audit what it will actually do:
+
+```text
+orange_inspect_ows
+   │  (reads XML + opcode-scans pickled properties; never calls pickle.loads())
+   ├──► returns missing_files[] & python_scripts[]
+   ▼
+orange_prepare_ows
+   │  (remaps broken local paths & optional autocommit=True into a new .ows copy)
+   ▼
+orange_open_workflow
+   │  (boots WidgetsScheme, sets basedir, waits for signals & manual nodes to settle)
+   ├──► orange_get_widget_summary / orange_read_widget_table
+   └──► orange_capture_canvas / orange_capture_widget / orange_capture_all_widgets
+```
+
+1. Call `orange_inspect_ows(ows_path)` first. Orange saves node properties either as Python literals or base64-encoded pickles. `ows.py` decodes pickle payloads through `pickletools.genops()` (skipping `STACK_GLOBAL` module and class symbols) instead of `pickle.loads()`, so untrusted `.ows` files never instantiate arbitrary Python objects during inspection. You get back the node graph, every `OWPythonScript` code block, `autocommit` flags, and any referenced dataset or lexicon paths missing on disk.
+2. Call `orange_prepare_ows(source_path, output_path, file_overrides=..., enable_autocommit=True)` to rewrite broken `RecentPath` structures or `Preprocess Text` filter paths (`sw_path`, `lx_path`) into a new `.ows` copy while leaving the original workflow intact.
+3. Call `orange_open_workflow(ows_path, basedir=..., wait_timeout=90.0)` to load the scheme into Orange's `WidgetsScheme`, monitor `signal_manager.is_pending()` and widget `processingState` until all nodes settle, and optionally trigger `apply()` on nodes configured with `autocommit=False`.
+4. Read metrics with `orange_get_widget_summary` (covering `Corpus Viewer`, `Corpus`, `Preprocess Text`, `Data Table`, `Bag of Words`, `File`, `Python Script`, `Distributions`, `Test and Score`, `Confusion Matrix`, `Predictions`, plus generic fallbacks) or render screenshots with `orange_capture_canvas` and `orange_capture_widget`. During widget capture, `OrangeRuntime` waits for Chromium `QWebEngineView.loadFinished` signals (required by `Orange3-Text`'s `Corpus Viewer`) and hides `MessageOverlayWidget` quick-tip banners right after `show()`.
+
+### Flow 2: Explore Every Widget, Dataset, and Official Add-on
+
+Orange's capabilities expand dramatically once official add-ons are present. Instead of hardcoding widget lists, `orange-mcp` inspects `QtWidgetRegistry`, `Orange/datasets`, `datasets.biolab.si`, and `https://orange.biolab.si/addons/list` live:
+
+```text
+orange_list_addons          -> see 18 official add-ons vs locally installed packages
+orange_install_addon        -> install missing add-ons & clear cached registry
+orange_list_categories      -> list all discovered categories (25 with full suite)
+orange_search_widgets       -> filter 286+ widgets by keyword, category, or signal type
+orange_describe_widget      -> inspect inputs, outputs, SettingsHandler keys & graph writers
+orange_list_datasets / fetch -> browse built-in & online repositories, export .tab/.csv
+```
+
+With core `Orange3==3.41.0` and all `18` compatible official add-ons installed on Python 3.12 (`22` Orange packages total in `.venv`), `orange_list_categories` discovers `286` widgets across `25` categories:
+
+- **Core Orange (`7` categories):** `Data` (12), `Transform` (25), `Visualize` (20), `Model` (20), `Evaluate` (9), `Unsupervised` (19), `Orange Obsolete` (2).
+- **Official add-ons (`18` categories):** `Text Mining` (30), `Spectroscopy` (20), `Textable` (20), `Bioinformatics` (16), `Time Series` (15), `Network` (11), `Single Cell` (11), `Prototypes` (9), `Educational` (8), `Fairness` (7), `Survival Analysis` (7), `Geo` (6), `Explain` (5), `Image Analytics` (5), `Pumice` (4), `Associate` (2), `SNOM` (2), `World Happiness` (1).
+
+### Flow 3: Build, Wire, and Save Workflows from Scratch (Workflow Studio)
+
+When no `.ows` file exists yet, an agent can assemble a complete visual pipeline step by step and export an `.ows` file that opens identically in Orange Desktop:
+
+```text
+orange_create_workflow
+   │
+   ▼
+orange_add_node (File / Corpus / Python Script / Learners / Plots / Add-on widgets)
+   │  (assigns unique ID & auto-grid coordinates or explicit [x, y])
+   ▼
+orange_connect_nodes
+   │  (resolves compatible Output -> Input channels via orangecanvas.scheme.link)
+   ▼
+orange_inspect_widget_controls ──► orange_configure_widget
+   │  (read live Qt combos, bounds & SettingsHandler keys; mutate settings, scripts, buttons)
+   ▼
+orange_save_workflow
+   │  (syncs live node properties & writes standard Orange v2.0 .ows XML)
+```
+
+- `orange_connect_nodes` calls `orangecanvas.scheme.link.possible_links()` and `compatible_channels()` to validate type compatibility before wiring. When `source_channel` and `target_channel` are omitted, it prefers default channels automatically.
+- `orange_inspect_widget_controls` enumerates every key in `settingsHandler.known_settings`, inspects `widget.controls`, and scans Qt child controls (`QCheckBox`, `QRadioButton`, `QComboBox` including item options, `QSpinBox`, `QDoubleSpinBox`, `QSlider`, `QLineEdit`, `QPushButton`).
+- `orange_configure_widget` applies flat or nested dotted settings (such as `graph.point_width`), loads local files on `OWFile` or `OWCorpus` when `file_path` is passed, updates and runs `OWPythonScript` code, clicks named Qt buttons (`"Apply"`, `"Reload"`, etc.), and triggers `unconditional_commit`, `apply`, or `commit.now()` before waiting for downstream propagation.
+
+### Flow 4: Inspect Signals, Read Tables, Export Reports and Vector Plots
+
+Every connection and visualization in an active workflow can be read back as structured data or publication files:
+
+- `orange_inspect_widget_signals` inspects every incoming and outgoing `SchemeLink`, unwrapping Orange `LazyValue` payloads to report whether a `Table`, `Corpus`, `DistMatrix`, `Results`, `Learner`, or `Model` is active on that wire.
+- `orange_read_widget_table` paginates live `Table` or `Corpus` instances on any input or output channel with `offset`, `limit`, and `columns` filtering.
+- `orange_export_widget_data` writes live tables/corpora (`.tab`, `.csv`, `.tsv`, `.xlsx`), `DistMatrix` objects (`.dst`), or fitted `Model` objects (`.pkcls`).
+- `orange_get_widget_report` invokes Orange's built-in `widget.create_report_html()` across any widget class, and `orange_build_workflow_report` combines a base64 canvas snapshot with multi-widget report HTML into one standalone document.
+- `orange_export_widget_plot` checks `widget.graph_name` and `widget.graph_writers` (for widgets like `Scatter Plot`, `Distributions`, `Box Plot`, or `Heat Map`) to write native `.svg`, `.pdf`, `.png`, or reproducible Matplotlib `.py` files directly without modal dialogs, falling back cleanly to `QSvgGenerator`, `QPdfWriter`, or `QWidget.grab()` for widgets without graph writers.
+
+### Flow 5: Run Headless Orange Pipelines (`orange_core_*`)
+
+When a task needs statistics, preprocessing, clustering, or cross-validation scores without creating GUI widgets, the `orange_core_*` tools call Orange's Python API directly on the worker thread:
+
+1. `orange_core_inspect_dataset`: loads a local file or built-in dataset (`"iris"`, `"housing"`, `"titanic"`, etc.) and returns domain roles plus per-column `min`, `max`, `mean`, `median`, `std`, missing counts, and discrete value counts.
+2. `orange_core_preprocess_data`: executes `Orange.preprocess.PreprocessorList` chains (`impute`, `continuize`, `normalize` with SD or Span, `discretize`, `remove_constant`, `remove_nan_rows`, `remove_nan_columns`, `select_best_features`, `project_pca`, `randomize`) and optionally saves the transformed table.
+3. `orange_core_unsupervised`: runs projections (`pca`, `tsne`, `mds`, `isomap`, `lda`, `truncated_svd`, `sparse_pca`), clusterers (`kmeans`, `dbscan`, `hierarchical`, `louvain` with cluster counts and silhouette score), or distance matrices (`euclidean`, `manhattan`, `cosine`, `pearson`, `spearman`, `jaccard`, `hamming`, `mahalanobis`).
+4. `orange_core_evaluate_models`: evaluates any combination of `Orange.modelling`, `Orange.classification`, or `Orange.regression` learners using `CrossValidation`, `ShuffleSplit`, `LeaveOneOut`, `TestOnTrainingData`, or `TestOnTestData`, returning classification (`CA`, `AUC`, `F1`, `Prec`, `Recall`, `MCC`, `LogLoss`) or regression (`MSE`, `RMSE`, `MAE`, `R2`, `SMAPE`) scores.
+5. `orange_core_run_python`: executes a Python snippet with `Orange`, `Table`, `Domain`, `np`, and optional loaded `data` pre-bound, capturing `stdout`, JSON-safe `result`, and optional `out_data` table summaries.
+
+### Walkthrough: Chaining Calls in One Session
+
+Here is how those calls flow together when an MCP client builds an analysis from a raw CSV file (`mini.csv`) without touching the desktop UI:
+
+1. Start a blank scheme with `orange_create_workflow({"title": "Iris PCA"})`.
+2. Add nodes: `orange_add_node({"widget_name_or_qname": "File", "settings": {"file_path": "mini.csv"}})`, then `orange_add_node({"widget_name_or_qname": "PCA"})`, then `orange_add_node({"widget_name_or_qname": "Scatter Plot"})`. Each call returns a `node_id` (`"0"`, `"1"`, `"2"`).
+3. Wire them with `orange_connect_nodes({"source_node": "0", "target_node": "1"})` and `orange_connect_nodes({"source_node": "1", "target_node": "2"})`. Orange automatically binds `Data -> Data` on the first link and `Transformed Data -> Data` on the second.
+4. Inspect and read results: call `orange_inspect_widget_signals({"node_id_or_title": "1"})` to verify active link payloads, then `orange_read_widget_table({"node_id_or_title": "1", "channel": "Transformed Data", "limit": 10})` to read computed PCA coordinates.
+5. Export deliverables: call `orange_export_widget_plot({"node_id_or_title": "2", "output_path": "scatter.svg", "fmt": "svg"})` for the vector chart, `orange_build_workflow_report({"output_html_path": "report.html", "include_canvas": true})` for the HTML summary, and `orange_save_workflow({"output_path": "pca_pipeline.ows"})` to keep the `.ows` file for Orange Desktop.
+
+---
 
 ## Installation
 
-Python 3.11 or 3.12 is recommended (tested on Python 3.12 with `Orange3==3.41.0` and all `18` official add-ons).
+`orange-mcp` supports Python `3.11` and `3.12` (tested on Windows 11 with Python `3.12.16`, `Orange3==3.41.0`, `PyQt5==5.15.11`, and `PyQtWebEngine==5.15.7`).
 
 Using [`uv`](https://docs.astral.sh/uv/):
 
-```bash
+```powershell
 git clone https://github.com/CieL7s/orange-mcp.git
 cd orange-mcp
 
 uv venv --python 3.12 .venv
-# Linux / macOS:
-source .venv/bin/activate
 # Windows PowerShell:
 .venv\Scripts\Activate.ps1
+# Linux / macOS:
+# source .venv/bin/activate
 
-# Core Orange3 MCP server:
+# 1. Core Orange3 server + tests:
 uv pip install -e ".[dev]"
 
-# Core + Text Mining + PySastrawi:
+# 2. Core + Indonesian/general text mining (Orange3-Text, Textable, PySastrawi):
 uv pip install -e ".[text,report,dev]"
 
-# Full Orange Data Mining suite (all compatible official add-ons):
+# 3. Full suite (all compatible official add-ons + report/Excel helpers + tests):
 uv pip install -e ".[all-addons,report,dev]"
 ```
 
-## MCP Client Configuration
+Optional extras defined in [`pyproject.toml`](pyproject.toml):
+- `text`: `Orange3-Text`, `Orange3-Textable`, `PySastrawi`
+- `analytics`: `Orange3-Associate`, `Orange3-Explain`, `Orange3-Fairness`, `Orange3-Network`, `Orange3-Timeseries`, `Orange3-Survival-Analysis`, `Orange3-Geo`, `Orange3-Educational`, `Orange3-Prototypes`, `Orange3-WorldHappiness`, `Orange3-Pumice`
+- `vision`: `Orange3-ImageAnalytics`
+- `science`: `Orange3-Bioinformatics`, `Orange3-SingleCell`, `Orange-Spectroscopy`, `Orange-SNOM`
+- `all-addons`: combines `text`, `analytics`, `vision`, and `science`
+- `report`: `reportlab`, `openpyxl`
 
-Example entry for Antigravity (`~/.gemini/config/mcp_config.json`), Claude Desktop, or Cursor (see [`configs/antigravity-mcp-config.example.json`](configs/antigravity-mcp-config.example.json)):
+---
+
+## Client Configuration
+
+### Antigravity / Claude Desktop / Cursor (`stdio`)
+
+See [`configs/antigravity-mcp-config.example.json`](configs/antigravity-mcp-config.example.json). Point `command` directly to the `.venv` Python executable:
 
 ```json
 {
@@ -73,85 +198,128 @@ Example entry for Antigravity (`~/.gemini/config/mcp_config.json`), Claude Deskt
 }
 ```
 
-Or run directly over Streamable HTTP:
+### Streamable HTTP
 
 ```bash
 orange-mcp --transport streamable-http --host 127.0.0.1 --port 8000
 ```
 
-## Available Tools (`36`)
+---
 
-### Catalog, Datasets & Add-ons
-| Tool | Description |
-| :--- | :--- |
-| `orange_environment_info` | Installed Python, Orange3, Qt, all add-on versions, and active workflow info |
-| `orange_list_categories` | List all registered widget categories and counts (`Core` + add-ons) |
-| `orange_search_widgets` | Search widgets by keyword, category, input signal type, or output signal type |
-| `orange_describe_widget` | Inspect inputs, outputs, `SettingsHandler` schema, docstring, and plot exporters |
-| `orange_list_datasets` | List built-in Orange datasets, cached datasets, and `datasets.biolab.si` |
-| `orange_fetch_dataset` | Load or download a built-in/online dataset, export to file, and summarize schema |
-| `orange_list_addons` | Compare installed Orange add-on packages with `orange.biolab.si/addons/list` |
-| `orange_install_addon` | Install official Orange add-on packages and refresh the widget registry cache |
+## Complete Tool Reference (`37` Tools)
 
-### Static `.ows` Audit & Patching
-| Tool | Description |
-| :--- | :--- |
-| `orange_inspect_ows` | Safely parse `.ows` XML without `pickle.loads()` to inspect nodes, links, missing files, and scripts |
-| `orange_prepare_ows` | Create a patched `.ows` copy with updated dataset/stopword paths and optional `autocommit` |
+### Catalog, Datasets, and Add-ons (`8`)
 
-### Live Workflow Studio & Generic Widget Control
-| Tool | Description |
-| :--- | :--- |
-| `orange_create_workflow` | Start a new empty Orange workflow (`WidgetsScheme`) |
-| `orange_open_workflow` | Load and run an existing `.ows` workflow and wait for signal propagation |
-| `orange_save_workflow` | Sync all live widget properties and save the active workflow to `.ows` |
-| `orange_get_workflow_graph` | Inspect live nodes, positions, links, channels, and signal status |
-| `orange_add_node` | Add any registered widget onto the canvas and optionally configure it |
-| `orange_remove_node` | Remove a node and its attached links |
-| `orange_connect_nodes` | Connect nodes with explicit channels or automatic signal-type matching |
-| `orange_disconnect_nodes` | Remove link(s) between two workflow nodes |
-| `orange_inspect_widget_controls` | Introspect all live settings, Qt controls, combo choices, buttons, and writers |
-| `orange_configure_widget` | Set any setting, file path, `Python Script` code, or click a Qt button and commit |
-| `orange_close_workflow` | Close the active workflow and release Qt windows |
+| Tool | Key Arguments | Purpose |
+| :--- | :--- | :--- |
+| `orange_environment_info` | none | Return Python, Qt, Orange3, all installed add-on versions, and active workflow counts |
+| `orange_list_categories` | `refresh_registry=False` | List every widget category and widget count in the live registry |
+| `orange_search_widgets` | `query`, `category`, `input_type`, `output_type`, `limit=80` | Filter registered widgets by keyword, category, or channel data types |
+| `orange_describe_widget` | `widget_name_or_qname`, `include_settings_schema=True`, `include_source=False` | Return typed inputs/outputs, `SettingsHandler` keys, plot writers, docstring, and source path |
+| `orange_list_datasets` | `include_remote=False`, `search`, `language`, `limit=100` | List built-in datasets, cached local files, and `datasets.biolab.si` |
+| `orange_fetch_dataset` | `name_or_id`, `output_path`, `export_format="tab"`, `sample_rows=5` | Load or download a dataset, optionally export it, and return schema preview |
+| `orange_list_addons` | `include_official_registry=True` | Compare installed Orange packages with `https://orange.biolab.si/addons/list` |
+| `orange_install_addon` | `package_names`, `allow_official_only=True` | Install official Orange add-on packages and invalidate the widget registry cache |
 
-### Universal Signals, Data, Reports & Export
-| Tool | Description |
-| :--- | :--- |
-| `orange_list_widgets` | List every node in the active workflow with execution status & messages |
-| `orange_get_widget_summary` | Extract metrics, tables, confusion matrices, or native report summaries |
-| `orange_inspect_widget_signals` | Inspect active incoming/outgoing signal payloads on every link |
-| `orange_read_widget_table` | Paginate actual rows from any widget's live `Table` / `Corpus` |
-| `orange_export_widget_data` | Export live `Table`/`Corpus` (`.tab`/`.csv`/`.xlsx`), `DistMatrix` (`.dst`), or `Model` (`.pkcls`) |
-| `orange_get_widget_report` | Run Orange's native `create_report_html()` on any widget |
-| `orange_build_workflow_report` | Compile a standalone HTML report combining canvas PNG + multi-widget reports |
-| `orange_export_widget_plot` | Export native vector plots (`SVG`, `PDF`, `PNG`, Matplotlib `.py`) via `graph_writers` or Qt |
-| `orange_capture_canvas` | Render the workflow canvas diagram to high-DPI PNG |
-| `orange_capture_widget` | Capture a crisp PNG of any widget GUI (with `PyQtWebEngine` sync & overlay hiding) |
-| `orange_capture_all_widgets` | Batch-capture the canvas and multiple widgets into a folder |
+### Static `.ows` Audit and Path Patching (`2`)
 
-### Direct Headless Orange Python Engine
-| Tool | Description |
-| :--- | :--- |
-| `orange_core_inspect_dataset` | Compute per-column domain types, missing counts, and summary stats |
-| `orange_core_preprocess_data` | Run `Orange.preprocess` pipelines (`impute`, `continuize`, `normalize`, `discretize`, `project_pca`, etc.) |
-| `orange_core_unsupervised` | Run projections (`pca`/`tsne`/`mds`), clustering (`kmeans`/`dbscan`/`hierarchical`/`louvain`), or distances |
-| `orange_core_evaluate_models` | Evaluate classifiers or regressors via `Orange.evaluation` (`cross_validation`, `shuffle_split`, etc.) |
-| `orange_core_run_python` | Run scripted Python with `Orange`, `Table`, `Domain`, `np`, and `data` preloaded |
+| Tool | Key Arguments | Purpose |
+| :--- | :--- | :--- |
+| `orange_inspect_ows` | `ows_path` | Parse `.ows` XML and pickle opcodes safely without unpickling; return nodes, links, missing files, and scripts |
+| `orange_prepare_ows` | `source_path`, `output_path`, `file_overrides`, `enable_autocommit=False` | Remap file paths (`RecentPath`, `sw_path`, `lx_path`) and optionally toggle `autocommit` in a new `.ows` copy |
 
-## Running Tests
+### Live Workflow Studio and Controls (`11`)
 
-```bash
+| Tool | Key Arguments | Purpose |
+| :--- | :--- | :--- |
+| `orange_create_workflow` | `title=""`, `description=""`, `basedir` | Initialize an empty `WidgetsScheme` ready for programmatic authoring |
+| `orange_open_workflow` | `ows_path`, `basedir`, `wait_timeout=90.0`, `auto_commit_manual_nodes=True` | Load an existing `.ows` file, wait for signals, and trigger manual nodes |
+| `orange_save_workflow` | `output_path`, `pretty=True` | Sync live widget properties (`sync_node_properties()`) and write valid v2.0 `.ows` XML |
+| `orange_get_workflow_graph` | none | Return active nodes, coordinates, links, channel names, and signal activity flags |
+| `orange_add_node` | `widget_name_or_qname`, `title`, `position`, `settings`, `python_script`, `wait_timeout=45.0` | Instantiate any widget from the registry onto the canvas |
+| `orange_remove_node` | `node_id_or_title` | Remove a node and its attached links from the scheme |
+| `orange_connect_nodes` | `source_node`, `target_node`, `source_channel`, `target_channel`, `wait_timeout=60.0` | Wire two nodes with explicit channels or automatic signal-type matching |
+| `orange_disconnect_nodes` | `source_node`, `target_node`, `source_channel`, `target_channel` | Remove matching links between two nodes |
+| `orange_inspect_widget_controls` | `node_id_or_title` | List live settings, `widget.controls`, Qt widget options/bounds, buttons, and plot writers |
+| `orange_configure_widget` | `node_id_or_title`, `settings`, `python_script`, `button_text`, `trigger_commit=True`, `wait_timeout=60.0` | Update settings, file paths, or scripts live, click named buttons, and commit downstream |
+| `orange_close_workflow` | none | Close the active workflow and release Qt windows |
+
+### Signals, Tabular Reads, Native Reports, and Visual Export (`11`)
+
+| Tool | Key Arguments | Purpose |
+| :--- | :--- | :--- |
+| `orange_list_widgets` | none | Return node status (`is_blocking`, `processing_state`) and info/warning/error messages |
+| `orange_get_widget_summary` | `node_id_or_title`, `sample_rows=5` | Extract structured summaries, evaluation scores, confusion matrices, or report fallbacks |
+| `orange_inspect_widget_signals` | `node_id_or_title` | Inspect active incoming and outgoing signal payloads on connected links |
+| `orange_read_widget_table` | `node_id_or_title`, `channel`, `offset=0`, `limit=50`, `columns`, `direction="output"` | Paginate rows from any active `Table` or `Corpus` signal |
+| `orange_export_widget_data` | `node_id_or_title`, `output_path`, `channel` | Export live `Table`/`Corpus` (`.tab`/`.csv`/`.tsv`/`.xlsx`), `DistMatrix` (`.dst`), or `Model` (`.pkcls`) |
+| `orange_get_widget_report` | `node_id_or_title`, `save_html_path` | Call Orange's native `create_report_html()` on any widget and return text + HTML |
+| `orange_build_workflow_report` | `output_html_path`, `node_ids`, `include_canvas=True` | Build a standalone multi-widget HTML report with embedded canvas PNG |
+| `orange_export_widget_plot` | `node_id_or_title`, `output_path`, `fmt="auto"`, `width=1080`, `height=700` | Export plots natively via `graph_writers` (`.svg`, `.pdf`, `.png`, `.py`) or Qt fallback |
+| `orange_capture_canvas` | `output_path`, `scale=2.0`, `clear_selection=True` | Render the full `SchemeEditWidget` canvas to a high-DPI PNG |
+| `orange_capture_widget` | `node_id_or_title`, `output_path`, `width=1080`, `height=700`, `dismiss_advice=True`, `doc_index`, `learner_index` | Capture a widget's live GUI PNG (syncs `QWebEngineView` and hides quick-tip overlays) |
+| `orange_capture_all_widgets` | `output_dir`, `include_canvas=True`, `node_ids`, `width=1080`, `height=700` | Batch-capture the workflow canvas and all/selected widgets into one folder |
+
+### Headless Orange Python Core (`5`)
+
+| Tool | Key Arguments | Purpose |
+| :--- | :--- | :--- |
+| `orange_core_inspect_dataset` | `source`, `sample_rows=10`, `compute_stats=True` | Load a file or built-in dataset and compute column types, missing counts, and summary stats |
+| `orange_core_preprocess_data` | `source`, `steps`, `output_path`, `sample_rows=5` | Run `Orange.preprocess.PreprocessorList` steps and optionally save the output table |
+| `orange_core_unsupervised` | `source`, `method`, `params`, `output_path`, `sample_rows=10` | Run PCA/t-SNE/MDS/Isomap/LDA, KMeans/DBSCAN/Hierarchical/Louvain, or distance metrics |
+| `orange_core_evaluate_models` | `source`, `learners`, `sampling="cross_validation"`, `cv_folds=5`, `train_size=0.66`, `repeats=10`, `stratified=True`, `test_source` | Evaluate classification or regression learners via `Orange.evaluation` |
+| `orange_core_run_python` | `code`, `source`, `sample_rows=10` | Run custom Python with `Orange`, `Table`, `Domain`, `np`, and optional loaded `data` |
+
+---
+
+## Repository Structure
+
+```text
+orange-mcp/
+├── configs/
+│   └── antigravity-mcp-config.example.json
+├── src/orange_mcp/
+│   ├── __init__.py          # Package version (0.2.0)
+│   ├── __main__.py          # Entry point for `python -m orange_mcp`
+│   ├── _helpers.py          # JSON sanitization, filename helper, Table loaders
+│   ├── catalog.py           # Widget registry queries, datasets, official add-on manager
+│   ├── core_engine.py       # Headless Orange.data, preprocess, clustering, evaluation, scripting
+│   ├── ows.py               # Safe static .ows XML inspection (pickletools) & path patching
+│   ├── runtime.py           # Main-thread QApplication, WidgetsScheme studio & high-DPI capture
+│   ├── widget_introspect.py # Settings, Qt controls, signal inspection, OWReport & graph_writers
+│   └── server.py            # FastMCP/MCPServer tool registration + stdio/HTTP runner
+├── tests/
+│   ├── test_core_engine.py  # Dataset fetch, preprocessing, clustering, ML eval, script & add-ons
+│   ├── test_mcp_live.py     # Full stdio client round-trip + studio build, SVG, report & .ows save
+│   └── test_ows.py          # Static XML inspection, path remapping & RecentPath serialization
+├── LICENSE
+├── pyproject.toml
+├── README.md
+└── README.id.md
+```
+
+---
+
+## Testing and Known Notes
+
+Run the test suite after installing dependencies:
+
+```powershell
 pytest -v
 ```
 
-- `tests/test_ows.py` tests static `.ows` parsing and path remapping.
-- `tests/test_core_engine.py` tests headless datasets, preprocessing, clustering/projection/distance, supervised evaluation, and scripted Python.
-- `tests/test_mcp_live.py` runs real stdio MCP round-trips covering `.ows` loading/captures AND building a fresh workflow from scratch, configuring widgets, inspecting signals/tables, exporting SVG plots, building HTML reports, and saving `.ows`.
+Latest verified test run on Python `3.12.16` with `Orange3==3.41.0` and all `18` official add-ons installed: `11 passed` across [`tests/test_core_engine.py`](tests/test_core_engine.py), [`tests/test_mcp_live.py`](tests/test_mcp_live.py), and [`tests/test_ows.py`](tests/test_ows.py), including live stdio client round-trips that build a `File -> PCA -> Scatter Plot` pipeline from scratch, inspect signals, read paginated tables, export CSV and vector `.svg`, compile an HTML report, and save `.ows`.
 
-## Security Note
+Observed behavior when all `18` official add-ons are loaded on Python 3.12:
+- `_textable.widgets.OWTextableTreetagger` inside `Orange3-Textable` fails to import during discovery because its dependency `treetaggerwrapper` calls `configparser.SafeConfigParser` (removed in Python 3.12). `orangecanvas.registry.discovery` logs a warning and skips that widget without interrupting the remaining `20` Textable widgets or other add-ons.
+- `Orange3-Fairness` logs warnings at discovery time when optional `aif360` extras (`tensorflow`, `fairlearn`, `inFairness`) are absent; those specific algorithms stay unavailable while the remaining fairness widgets register normally.
 
-`.ows` workflows can store pickled widget states and `Python Script` (`OWPythonScript`) code, and `orange_core_run_python` / `orange_configure_widget(python_script=...)` run Python code inside the server environment. Always inspect unfamiliar `.ows` files with `orange_inspect_ows` before executing them with `orange_open_workflow`.
+---
+
+## Security
+
+`.ows` workflows can contain pickled widget states and `Python Script` (`OWPythonScript`) code blocks. `orange_inspect_ows` parses XML and scans pickle opcodes without calling `pickle.loads()`, so inspect any external `.ows` file and review its `python_scripts` field before loading it with `orange_open_workflow`. Note also that `orange_configure_widget(python_script=...)` and `orange_core_run_python` execute Python directly inside the server process, and `orange_install_addon` installs packages into the active Python environment (`allow_official_only=True` restricts installations to packages listed in `https://orange.biolab.si/addons/list`).
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).
