@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "orange-mcp": {
+      "command": "C:/path/to/orange-mcp/.venv/Scripts/python.exe",
+      "args": [
+        "-m",
+        "orange_mcp"
+      ]
+    }
+  }
+}
