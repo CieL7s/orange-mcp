@@ -1,27 +1,35 @@
-"""Live Orange3 + PyQt5 execution, inspection, and screenshot engine."""
+"""Live Orange3 + PyQt5 execution, workflow authoring, control, signal, report, and capture engine."""
 
 from __future__ import annotations
 
+import base64
+import html as html_lib
 import importlib.metadata
 import os
-import re
 import sys
 import time
+import warnings
 import xml.etree.ElementTree as ET
 from concurrent.futures import Future
 from pathlib import Path
 from typing import Any, Callable
 
-from .ows import inspect_ows
-
-
-def _safe_filename(text: str) -> str:
-    cleaned = re.sub(r"[^\w\-. ]+", "_", text).strip().replace(" ", "_")
-    return re.sub(r"_+", "_", cleaned).strip("_") or "widget"
+from ._helpers import json_safe, safe_filename, summarize_table
+from .catalog import resolve_widget_description
+from .widget_introspect import (
+    configure_widget as _configure_widget,
+    export_widget_data as _export_widget_data,
+    export_widget_plot as _export_widget_plot,
+    extract_universal_summary,
+    get_widget_report as _get_widget_report,
+    inspect_widget_controls as _inspect_widget_controls,
+    inspect_widget_signals as _inspect_widget_signals,
+    read_widget_table as _read_widget_table,
+)
 
 
 class OrangeRuntime:
-    """Manages the Qt application, Orange widget registry, and active workflow."""
+    """Manages Qt, Orange's full widget registry, and live multi-widget workflows."""
 
     def __init__(self) -> None:
         self._app: Any = None
@@ -38,12 +46,12 @@ class OrangeRuntime:
     # Qt lifecycle & thread marshalling
     # ------------------------------------------------------------------
     def ensure_qt(self) -> Any:
-        """Initialize QApplication (with WebEngine OpenGL sharing) on the current thread."""
+        """Initialize ``QApplication`` (with WebEngine OpenGL sharing) on the current thread."""
         if self._app is not None:
             return self._app
 
         from PyQt5 import QtWebEngineWidgets  # noqa: F401 - must precede QApplication
-        from PyQt5.QtCore import QObject, Qt, QTimer, pyqtSignal
+        from PyQt5.QtCore import QObject, Qt, pyqtSignal
         from PyQt5.QtWidgets import QApplication
 
         existing = QApplication.instance()
@@ -70,11 +78,10 @@ class OrangeRuntime:
 
         self._app = app
         self._dispatcher = _Dispatcher()
-        self._QTimer = QTimer
         return app
 
     def run_on_qt(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-        """Execute `fn` on the Qt application thread and return its result."""
+        """Execute ``fn`` on the Qt application thread and return its result."""
         app = self.ensure_qt()
         from PyQt5.QtCore import QThread
 
@@ -90,9 +97,9 @@ class OrangeRuntime:
 
             QMetaObject.invokeMethod(self._app, "quit", Qt.QueuedConnection)
 
-    def ensure_registry(self) -> Any:
-        """Discover and cache installed Orange3 and add-on widget descriptions."""
-        if self._registry is not None:
+    def ensure_registry(self, force_refresh: bool = False) -> Any:
+        """Discover and cache installed Orange3 core and add-on widget descriptions."""
+        if self._registry is not None and not force_refresh:
             return self._registry
 
         self.ensure_qt()
@@ -101,18 +108,26 @@ class OrangeRuntime:
         from orangecanvas.registry import WidgetRegistry, cache, set_global_registry
         from orangecanvas.registry.qt import QtRegistryHandler
 
-        cfg = orange_config.Config()
-        oc_config.set_default(cfg)
-        cfg.init()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            cfg = orange_config.Config()
+            oc_config.set_default(cfg)
+            cfg.init()
 
-        reg = WidgetRegistry()
-        handler = QtRegistryHandler(registry=reg)
-        wd = cfg.widget_discovery(handler, cached_descriptions=cache.registry_cache())
-        wd.run(cfg.widgets_entry_points())
-        cache.save_registry_cache(wd.cached_descriptions)
+            reg = WidgetRegistry()
+            handler = QtRegistryHandler(registry=reg)
+            cached = {} if force_refresh else cache.registry_cache()
+            wd = cfg.widget_discovery(handler, cached_descriptions=cached)
+            wd.run(cfg.widgets_entry_points())
+            cache.save_registry_cache(wd.cached_descriptions)
+
         set_global_registry(reg)
         self._registry = reg
         return reg
+
+    def invalidate_registry(self) -> None:
+        """Clear cached widget registry so newly installed add-ons can be discovered."""
+        self._registry = None
 
     # ------------------------------------------------------------------
     # Event loop helpers
@@ -160,39 +175,77 @@ class OrangeRuntime:
         return False
 
     # ------------------------------------------------------------------
-    # Public runtime operations
+    # Environment & workflow lifecycle
     # ------------------------------------------------------------------
     def environment_info(self) -> dict[str, Any]:
-        """Return installed Python, Orange3, Qt, and add-on package versions."""
-        pkgs = [
+        """Return installed Python, Orange3, Qt, and discovered Orange add-on versions."""
+        core_pkgs = [
             "Orange3",
-            "Orange3-Text",
             "orange-canvas-core",
             "orange-widget-base",
             "PyQt5",
             "PyQtWebEngine",
-            "PySastrawi",
             "mcp",
             "scikit-learn",
             "pandas",
+            "numpy",
+            "scipy",
         ]
         versions: dict[str, str | None] = {}
-        for name in pkgs:
+        for name in core_pkgs:
             try:
                 versions[name] = importlib.metadata.version(name)
             except importlib.metadata.PackageNotFoundError:
                 versions[name] = None
 
+        addons: dict[str, str] = {}
+        for dist in sorted(importlib.metadata.distributions(), key=lambda d: d.metadata.get("Name", "").lower()):
+            pkg_name = dist.metadata.get("Name", "")
+            low = pkg_name.lower()
+            if low.startswith(("orange3-", "orange-")) and low not in {"orange-canvas-core", "orange-widget-base"}:
+                addons[pkg_name] = dist.version
+
         info: dict[str, Any] = {
             "python_version": sys.version.split()[0],
             "platform": sys.platform,
             "packages": versions,
+            "installed_addons": addons,
             "registry_initialized": self._registry is not None,
             "active_workflow": str(self._ows_path) if self._ows_path else None,
+            "active_node_count": len(self._id_to_node),
         }
         if self._registry is not None:
             info["registered_widget_count"] = len(self._registry.widgets())
+            info["registered_category_count"] = len(self._registry.categories())
         return info
+
+    def create_workflow(
+        self,
+        title: str = "",
+        description: str = "",
+        basedir: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """Create a brand-new empty Orange workflow ready for nodes, links, and execution."""
+        self.close_workflow()
+        self.ensure_registry()
+
+        from orangewidget.workflow.widgetsscheme import WidgetsScheme
+
+        scheme = WidgetsScheme(title=title, description=description)
+        base = Path(basedir).resolve() if basedir else Path.cwd().resolve()
+        scheme.set_runtime_env("basedir", str(base))
+
+        self._scheme = scheme
+        self._basedir = base
+        self._ows_path = None
+        self._id_to_node = {}
+        self._node_to_id = {}
+        return {
+            "created": True,
+            "title": title,
+            "description": description,
+            "basedir": str(base),
+        }
 
     def open_workflow(
         self,
@@ -201,7 +254,7 @@ class OrangeRuntime:
         wait_timeout: float = 90.0,
         auto_commit_manual_nodes: bool = True,
     ) -> dict[str, Any]:
-        """Load an `.ows` workflow, instantiate its widgets, and wait for signal propagation."""
+        """Load an ``.ows`` workflow, instantiate its widgets, and wait for signal propagation."""
         path = Path(ows_path).resolve()
         if not path.is_file():
             raise FileNotFoundError(f"Workflow file not found: {path}")
@@ -236,7 +289,6 @@ class OrangeRuntime:
 
         settled = self._wait_until_idle(timeout_sec=wait_timeout)
 
-        # Trigger nodes with autocommit=False if requested so downstream nodes receive data
         triggered_manual: list[str] = []
         if auto_commit_manual_nodes:
             for nid, node in self._id_to_node.items():
@@ -258,6 +310,28 @@ class OrangeRuntime:
             "settled": settled,
             "triggered_manual_nodes": triggered_manual,
             "widgets": self.list_widgets()["widgets"],
+        }
+
+    def save_workflow(self, output_path: str | Path, pretty: bool = True) -> dict[str, Any]:
+        """Serialize the active workflow (including live settings & layout) to an ``.ows`` file."""
+        scheme = self._require_scheme()
+        from orangecanvas.scheme.readwrite import scheme_to_ows_stream
+
+        out = Path(output_path).resolve()
+        if out.suffix.lower() != ".ows":
+            out = out.with_suffix(".ows")
+        out.parent.mkdir(parents=True, exist_ok=True)
+
+        scheme.sync_node_properties()
+        with open(out, "wb") as f:
+            scheme_to_ows_stream(scheme, f, pretty=pretty, pickle_fallback=True)
+
+        self._ows_path = out
+        return {
+            "output_path": str(out),
+            "size_bytes": out.stat().st_size,
+            "node_count": len(scheme.nodes),
+            "link_count": len(scheme.links),
         }
 
     def close_workflow(self) -> dict[str, Any]:
@@ -293,9 +367,222 @@ class OrangeRuntime:
         self._node_to_id = {}
         return {"closed": had_workflow}
 
+    # ------------------------------------------------------------------
+    # Workflow Studio: build, wire, inspect & configure live nodes
+    # ------------------------------------------------------------------
+    def _next_node_id(self) -> str:
+        numeric_ids = [int(k) for k in self._id_to_node if k.isdigit()]
+        next_num = (max(numeric_ids) + 1) if numeric_ids else 0
+        while str(next_num) in self._id_to_node:
+            next_num += 1
+        return str(next_num)
+
+    def _auto_position(self) -> tuple[float, float]:
+        idx = len(self._id_to_node)
+        col = idx % 5
+        row = idx // 5
+        return (150.0 + col * 220.0, 140.0 + row * 150.0)
+
+    def add_node(
+        self,
+        widget_name_or_qname: str,
+        title: str | None = None,
+        position: list[float] | tuple[float, float] | None = None,
+        settings: dict[str, Any] | None = None,
+        python_script: str | None = None,
+        wait_timeout: float = 45.0,
+    ) -> dict[str, Any]:
+        """Instantiate any widget from the Orange catalog and add it to the active workflow."""
+        scheme = self._require_scheme()
+        reg = self.ensure_registry()
+
+        from orangecanvas.scheme import SchemeNode
+
+        desc = resolve_widget_description(reg, widget_name_or_qname)
+        pos = (float(position[0]), float(position[1])) if position else self._auto_position()
+        node = SchemeNode(desc, title=title or desc.name, position=pos)
+        scheme.add_node(node)
+
+        nid = self._next_node_id()
+        self._id_to_node[nid] = node
+        self._node_to_id[node] = nid
+
+        widget = scheme.widget_for_node(node)
+        config_info = None
+        if settings or python_script is not None:
+            config_info = _configure_widget(
+                widget,
+                settings=settings,
+                python_script=python_script,
+                trigger_commit=True,
+            )
+
+        settled = self._wait_until_idle(timeout_sec=wait_timeout)
+        return {
+            "node_id": nid,
+            "title": node.title,
+            "name": desc.name,
+            "qualified_name": desc.qualified_name,
+            "position": list(node.position),
+            "settled": settled,
+            "configuration": config_info,
+            "messages": self._widget_messages(widget),
+        }
+
+    def remove_node(self, node_id_or_title: str) -> dict[str, Any]:
+        """Remove a node and any attached links from the active workflow."""
+        scheme = self._require_scheme()
+        nid, node = self._resolve_node(node_id_or_title)
+        title = node.title
+        scheme.remove_node(node)
+        self._id_to_node.pop(nid, None)
+        self._node_to_id.pop(node, None)
+        self._wait_until_idle(timeout_sec=10.0, quiet_sec=0.2)
+        return {"removed_node_id": nid, "title": title}
+
+    def connect_nodes(
+        self,
+        source_node: str,
+        target_node: str,
+        source_channel: str | None = None,
+        target_channel: str | None = None,
+        wait_timeout: float = 60.0,
+    ) -> dict[str, Any]:
+        """Connect two workflow nodes, auto-matching compatible channels if omitted."""
+        scheme = self._require_scheme()
+        from orangecanvas.scheme.link import SchemeLink, compatible_channels, possible_links
+
+        src_id, src = self._resolve_node(source_node)
+        dst_id, dst = self._resolve_node(target_node)
+
+        pairs = possible_links(src, dst)
+        if not pairs:
+            src_outs = [(c.name, list(c.types)) for c in src.output_channels()]
+            dst_ins = [(c.name, list(c.types)) for c in dst.input_channels()]
+            raise ValueError(
+                f"No compatible channels between {src.title!r} outputs {src_outs} and {dst.title!r} inputs {dst_ins}."
+            )
+
+        chosen_src = None
+        chosen_dst = None
+        if source_channel or target_channel:
+            for s_ch, d_ch in pairs:
+                if source_channel and s_ch.name.strip().lower() != source_channel.strip().lower():
+                    continue
+                if target_channel and d_ch.name.strip().lower() != target_channel.strip().lower():
+                    continue
+                chosen_src, chosen_dst = s_ch, d_ch
+                break
+            if chosen_src is None:
+                avail = [(s.name, d.name) for s, d in pairs]
+                raise ValueError(
+                    f"Channel pair ({source_channel!r} -> {target_channel!r}) not compatible. Valid pairs: {avail}"
+                )
+        else:
+            # Prefer default-marked channels when multiple valid pairs exist
+            for s_ch, d_ch in pairs:
+                if getattr(s_ch, "default", False) or getattr(d_ch, "default", False):
+                    chosen_src, chosen_dst = s_ch, d_ch
+                    break
+            if chosen_src is None:
+                chosen_src, chosen_dst = pairs[0]
+
+        if not compatible_channels(chosen_src, chosen_dst):
+            raise ValueError(f"Incompatible channel pair: {chosen_src.name} -> {chosen_dst.name}")
+
+        link = SchemeLink(src, chosen_src, dst, chosen_dst)
+        scheme.add_link(link)
+        settled = self._wait_until_idle(timeout_sec=wait_timeout)
+
+        dst_widget = scheme.widget_for_node(dst)
+        return {
+            "source": {"node_id": src_id, "title": src.title, "channel": chosen_src.name},
+            "target": {"node_id": dst_id, "title": dst.title, "channel": chosen_dst.name},
+            "enabled": bool(link.enabled),
+            "settled": settled,
+            "target_messages": self._widget_messages(dst_widget) if dst_widget else [],
+        }
+
+    def disconnect_nodes(
+        self,
+        source_node: str,
+        target_node: str,
+        source_channel: str | None = None,
+        target_channel: str | None = None,
+    ) -> dict[str, Any]:
+        """Remove link(s) between two workflow nodes."""
+        scheme = self._require_scheme()
+        src_id, src = self._resolve_node(source_node)
+        dst_id, dst = self._resolve_node(target_node)
+
+        removed = 0
+        for link in list(scheme.find_links(source_node=src, sink_node=dst)):
+            if source_channel and link.source_channel.name.lower() != source_channel.lower():
+                continue
+            if target_channel and link.sink_channel.name.lower() != target_channel.lower():
+                continue
+            scheme.remove_link(link)
+            removed += 1
+
+        self._wait_until_idle(timeout_sec=15.0, quiet_sec=0.3)
+        return {
+            "source_node_id": src_id,
+            "target_node_id": dst_id,
+            "removed_links": removed,
+        }
+
+    def get_workflow_graph(self) -> dict[str, Any]:
+        """Return full live workflow nodes, links, channel states, and execution status."""
+        scheme = self._require_scheme()
+        sm = scheme.signal_manager
+        nodes_out = []
+        for nid, node in self._id_to_node.items():
+            w = scheme.widget_for_node(node)
+            nodes_out.append(
+                {
+                    "node_id": nid,
+                    "title": node.title,
+                    "name": node.description.name,
+                    "qualified_name": node.description.qualified_name,
+                    "position": list(node.position) if node.position else None,
+                    "inputs": [c.name for c in node.input_channels()],
+                    "outputs": [c.name for c in node.output_channels()],
+                    "is_blocking": bool(w.isBlocking()) if w else False,
+                    "messages": self._widget_messages(w) if w else [],
+                }
+            )
+        links_out = []
+        for link in scheme.links:
+            sigs = sm.signals_on_link(link)
+            links_out.append(
+                {
+                    "source_node_id": self._node_to_id.get(link.source_node),
+                    "source_title": link.source_node.title,
+                    "source_channel": link.source_channel.name,
+                    "target_node_id": self._node_to_id.get(link.sink_node),
+                    "target_title": link.sink_node.title,
+                    "target_channel": link.sink_channel.name,
+                    "enabled": bool(link.enabled),
+                    "has_active_signal": bool(sigs),
+                }
+            )
+        return {
+            "workflow_path": str(self._ows_path) if self._ows_path else None,
+            "basedir": str(self._basedir) if self._basedir else None,
+            "node_count": len(nodes_out),
+            "link_count": len(links_out),
+            "nodes": nodes_out,
+            "links": links_out,
+        }
+
+    # ------------------------------------------------------------------
+    # Node resolution & introspection wrappers
+    # ------------------------------------------------------------------
     def _require_scheme(self) -> Any:
         if self._scheme is None:
-            raise RuntimeError("No active workflow loaded. Call orange_open_workflow first.")
+            raise RuntimeError(
+                "No active workflow loaded. Call orange_open_workflow or orange_create_workflow first."
+            )
         return self._scheme
 
     def _resolve_node(self, node_id_or_title: str) -> tuple[str, Any]:
@@ -348,186 +635,189 @@ class OrangeRuntime:
                     "messages": self._widget_messages(w) if w else [],
                 }
             )
-        return {"workflow_path": str(self._ows_path), "widgets": items}
+        return {
+            "workflow_path": str(self._ows_path) if self._ows_path else None,
+            "widgets": items,
+        }
 
-    # ------------------------------------------------------------------
-    # Structured widget data extraction
-    # ------------------------------------------------------------------
-    def get_widget_summary(self, node_id_or_title: str, sample_rows: int = 5) -> dict[str, Any]:
-        """Extract structured metrics, tables, or document previews from a widget."""
+    def inspect_widget_controls(self, node_id_or_title: str) -> dict[str, Any]:
         scheme = self._require_scheme()
         nid, node = self._resolve_node(node_id_or_title)
         w = scheme.widget_for_node(node)
-        qname = node.description.qualified_name
-        cls_name = type(w).__name__
+        return _inspect_widget_controls(nid, node, w)
 
-        result: dict[str, Any] = {
+    def configure_widget(
+        self,
+        node_id_or_title: str,
+        settings: dict[str, Any] | None = None,
+        python_script: str | None = None,
+        button_text: str | None = None,
+        trigger_commit: bool = True,
+        wait_timeout: float = 60.0,
+    ) -> dict[str, Any]:
+        scheme = self._require_scheme()
+        nid, node = self._resolve_node(node_id_or_title)
+        w = scheme.widget_for_node(node)
+        res = _configure_widget(
+            w,
+            settings=settings,
+            python_script=python_script,
+            button_text=button_text,
+            trigger_commit=trigger_commit,
+        )
+        settled = self._wait_until_idle(timeout_sec=wait_timeout)
+        return {
             "node_id": nid,
             "title": node.title,
-            "name": node.description.name,
-            "widget_class": cls_name,
-            "qualified_name": qname,
+            "settled": settled,
             "messages": self._widget_messages(w),
+            **res,
         }
 
-        # 1. Corpus Viewer
-        if cls_name == "OWCorpusViewer":
-            corpus = getattr(w, "corpus", None)
-            result["info"] = {
-                "tokens": getattr(w, "n_tokens", None),
-                "types": getattr(w, "n_types", None),
-                "matching": getattr(w, "n_matching", None),
-                "matches": getattr(w, "n_matches", None),
-                "show_tokens": bool(getattr(w, "show_tokens", False)),
-            }
-            if corpus is not None:
-                docs: list[dict[str, Any]] = []
-                tok_list = list(corpus.ngrams_iterator(include_postags=True)) if corpus.has_tokens() else None
-                display_feats = [f.name for f in getattr(w, "display_features", ())]
-                for i in range(min(sample_rows, len(corpus))):
-                    row_data = {fname: str(corpus[i, fname]) for fname in display_feats}
-                    entry: dict[str, Any] = {"index": i, "fields": row_data}
-                    if tok_list is not None:
-                        entry["tokens"] = tok_list[i]
-                    docs.append(entry)
-                result["sample_documents"] = docs
-            return result
+    def inspect_widget_signals(self, node_id_or_title: str) -> dict[str, Any]:
+        scheme = self._require_scheme()
+        nid, node = self._resolve_node(node_id_or_title)
+        w = scheme.widget_for_node(node)
+        return _inspect_widget_signals(scheme, nid, node, w)
 
-        # 2. Corpus
-        if cls_name == "OWCorpus":
-            corpus = getattr(w, "corpus", None)
-            if corpus is not None:
-                result["document_count"] = len(corpus)
-                result["language"] = getattr(w, "language", None)
-                result["used_text_features"] = [f.name for f in getattr(w, "used_attrs", ())]
-                result["title_variable"] = str(getattr(w, "title_variable", ""))
-                result["sample_titles"] = [str(t) for t in corpus.titles[:sample_rows]]
-            return result
+    def read_widget_table(
+        self,
+        node_id_or_title: str,
+        channel: str | None = None,
+        offset: int = 0,
+        limit: int = 50,
+        columns: list[str] | None = None,
+        direction: str = "output",
+    ) -> dict[str, Any]:
+        scheme = self._require_scheme()
+        nid, node = self._resolve_node(node_id_or_title)
+        w = scheme.widget_for_node(node)
+        return _read_widget_table(
+            scheme,
+            nid,
+            node,
+            w,
+            channel=channel,
+            offset=offset,
+            limit=limit,
+            columns=columns,
+            direction=direction,
+        )
 
-        # 3. Preprocess Text (Orange3-Text or Orange3)
-        if cls_name == "OWPreprocess":
-            result["autocommit"] = getattr(w, "autocommit", None)
-            result["preview"] = getattr(w, "preview", None)
-            result["output_info"] = getattr(w, "output_info", None)
-            result["storedsettings"] = self._json_safe(getattr(w, "storedsettings", None))
-            return result
+    def export_widget_data(
+        self,
+        node_id_or_title: str,
+        output_path: str,
+        channel: str | None = None,
+    ) -> dict[str, Any]:
+        scheme = self._require_scheme()
+        nid, node = self._resolve_node(node_id_or_title)
+        w = scheme.widget_for_node(node)
+        return _export_widget_data(scheme, nid, node, w, output_path=output_path, channel=channel)
 
-        # 4. Data Table
-        if cls_name == "OWTable":
-            inp = getattr(w, "input", None)
-            table = getattr(inp, "table", None) if inp is not None else None
-            if table is not None:
-                result.update(self._summarize_table(table, sample_rows=sample_rows))
-            return result
+    def get_widget_report(self, node_id_or_title: str, save_html_path: str | None = None) -> dict[str, Any]:
+        scheme = self._require_scheme()
+        nid, node = self._resolve_node(node_id_or_title)
+        w = scheme.widget_for_node(node)
+        return _get_widget_report(nid, node, w, save_html_path=save_html_path)
 
-        # 5. Bag of Words / File
-        if cls_name == "OWTBagOfWords":
-            result["parameters"] = {
-                "wlocal": getattr(w, "wlocal", None),
-                "wglobal": getattr(w, "wglobal", None),
-                "normalization": getattr(w, "normalization", None),
-            }
-            out_table = self._get_first_output_value(node)
-            if out_table is not None:
-                result.update(self._summarize_table(out_table, sample_rows=sample_rows))
-                return result
-            table = getattr(w, "data", None)
-            if table is not None and hasattr(table, "domain"):
-                result.update(self._summarize_table(table, sample_rows=sample_rows))
-            return result
+    def build_workflow_report(
+        self,
+        output_html_path: str,
+        node_ids: list[str] | None = None,
+        include_canvas: bool = True,
+    ) -> dict[str, Any]:
+        """Compile an HTML report combining the workflow diagram and Orange native widget reports."""
+        scheme = self._require_scheme()
+        out = Path(output_html_path).resolve()
+        out.parent.mkdir(parents=True, exist_ok=True)
 
-        if cls_name == "OWFile":
-            table = getattr(w, "data", None)
-            if table is not None and hasattr(table, "domain"):
-                result.update(self._summarize_table(table, sample_rows=sample_rows))
-            return result
+        sections: list[str] = []
+        if include_canvas and self._id_to_node:
+            canvas_tmp = out.with_suffix(".canvas.png")
+            self.capture_canvas(canvas_tmp)
+            b64 = base64.b64encode(canvas_tmp.read_bytes()).decode("ascii")
+            try:
+                canvas_tmp.unlink()
+            except OSError:
+                pass
+            sections.append(
+                "<section class='section'><h1>Workflow Canvas</h1>"
+                f"<div class='content'><img style='max-width:100%;height:auto;' src='data:image/png;base64,{b64}'/></div></section>"
+            )
 
-        # 6. Python Script
-        if cls_name == "OWPythonScript":
-            result["script_text"] = w.text.toPlainText() if hasattr(w, "text") else getattr(w, "scriptText", None)
-            out_data = w.console.locals.get("out_data") if hasattr(w, "console") else None
-            if out_data is not None and hasattr(out_data, "domain"):
-                result["out_data"] = self._summarize_table(out_data, sample_rows=sample_rows)
-            return result
+        targets = node_ids if node_ids is not None else list(self._id_to_node.keys())
+        included: list[str] = []
+        for nid in targets:
+            rid, node = self._resolve_node(nid)
+            w = scheme.widget_for_node(node)
+            try:
+                rep = _get_widget_report(rid, node, w)
+                if rep["report_html"]:
+                    sections.append(rep["report_html"])
+                    included.append(f"{rid}:{node.title}")
+            except Exception as exc:
+                sections.append(
+                    f"<section class='section'><h2>{html_lib.escape(node.title)}</h2>"
+                    f"<p>Report unavailable: {html_lib.escape(str(exc))}</p></section>"
+                )
 
-        # 7. Distributions
-        if cls_name == "OWDistributions":
-            data = getattr(w, "data", None)
-            cvar = getattr(w, "cvar", None)
-            var = getattr(w, "var", None)
-            result["variable"] = getattr(var, "name", None)
-            result["split_by"] = getattr(cvar, "name", None)
-            if data is not None:
-                result["row_count"] = len(data)
-                target_var = cvar or var
-                if target_var is not None and getattr(target_var, "is_discrete", False):
-                    col = data.get_column(target_var)
-                    counts: dict[str, int] = {}
-                    for val_idx, label in enumerate(target_var.values):
-                        counts[label] = int((col == val_idx).sum())
-                    result["value_counts"] = counts
-            return result
+        title = scheme.title or (self._ows_path.name if self._ows_path else "Orange Workflow Report")
+        html_doc = (
+            "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+            f"<title>{html_lib.escape(title)}</title>"
+            "<style>body{font-family:Segoe UI,Arial,sans-serif;max-width:1040px;margin:28px auto;color:#222;line-height:1.45;}"
+            ".section{border:1px solid #d7dee8;border-radius:6px;padding:16px 20px;margin:18px 0;background:#fff;}"
+            "h1,h2{color:#1F3A5F;margin-top:0;}table{border-collapse:collapse;width:100%;margin:10px 0;}"
+            "th,td{border:1px solid #d0d7de;padding:6px 10px;text-align:left;}th{background:#f3f6fa;}"
+            "</style></head><body>"
+            f"<h1>{html_lib.escape(title)}</h1>"
+            + "\n".join(sections)
+            + "</body></html>"
+        )
+        out.write_text(html_doc, encoding="utf-8")
+        return {
+            "output_path": str(out),
+            "sections_included": len(included),
+            "nodes": included,
+        }
 
-        # 8. Test and Score
-        if cls_name == "OWTestAndScore":
-            from PyQt5.QtCore import Qt
+    def export_widget_plot(
+        self,
+        node_id_or_title: str,
+        output_path: str,
+        fmt: str = "auto",
+        width: int = 1080,
+        height: int = 700,
+    ) -> dict[str, Any]:
+        scheme = self._require_scheme()
+        nid, node = self._resolve_node(node_id_or_title)
+        w = scheme.widget_for_node(node)
+        return _export_widget_plot(
+            nid,
+            node,
+            w,
+            output_path=output_path,
+            fmt=fmt,
+            width=width,
+            height=height,
+            pump_fn=self._pump_event_loop,
+        )
 
-            st = getattr(w, "score_table", None)
-            if st is not None:
-                m = st.model
-                headers = [m.headerData(c, Qt.Horizontal) for c in range(m.columnCount())]
-                rows = [
-                    {str(headers[c]): self._json_safe(m.index(r, c).data()) for c in range(m.columnCount())}
-                    for r in range(m.rowCount())
-                ]
-                result["headers"] = headers
-                result["scores"] = rows
-            return result
-
-        # 9. Confusion Matrix
-        if cls_name == "OWConfusionMatrix":
-            res = getattr(w, "results", None)
-            learners = list(getattr(w, "learners", ()))
-            result["learners"] = learners
-            if res is not None and getattr(w, "data", None) is not None:
-                from Orange.widgets.evaluate.owconfusionmatrix import confusion_matrix
-
-                class_names = list(w.data.domain.class_var.values)
-                matrices: dict[str, Any] = {}
-                for idx, lname in enumerate(learners):
-                    cm = confusion_matrix(res, idx)
-                    matrices[lname] = {
-                        "classes": class_names,
-                        "matrix": [[int(x) for x in row] for row in cm.tolist()],
-                    }
-                result["confusion_matrices"] = matrices
-            return result
-
-        # 10. Predictions
-        if cls_name == "OWPredictions":
-            from PyQt5.QtCore import Qt
-
-            result["predictors"] = [p.name for p in getattr(w, "predictors", ())]
-            st = getattr(w, "score_table", None)
-            if st is not None:
-                m = st.model
-                headers = [m.headerData(c, Qt.Horizontal) for c in range(m.columnCount())]
-                result["scores"] = [
-                    {str(headers[c]): self._json_safe(m.index(r, c).data()) for c in range(m.columnCount())}
-                    for r in range(m.rowCount())
-                ]
-            pred_out = self._get_first_output_value(node)
-            if pred_out is not None and hasattr(pred_out, "domain"):
-                result["predictions_table"] = self._summarize_table(pred_out, sample_rows=sample_rows)
-            return result
-
-        # Generic fallback
-        out_val = self._get_first_output_value(node)
-        if out_val is not None and hasattr(out_val, "domain"):
-            result["output_table"] = self._summarize_table(out_val, sample_rows=sample_rows)
-        elif hasattr(w, "data") and hasattr(getattr(w, "data", None), "domain"):
-            result.update(self._summarize_table(w.data, sample_rows=sample_rows))
-        return result
+    def get_widget_summary(self, node_id_or_title: str, sample_rows: int = 5) -> dict[str, Any]:
+        """Extract structured metrics, tables, or document previews from any widget."""
+        scheme = self._require_scheme()
+        nid, node = self._resolve_node(node_id_or_title)
+        w = scheme.widget_for_node(node)
+        return extract_universal_summary(
+            scheme,
+            nid,
+            node,
+            w,
+            messages=self._widget_messages(w),
+            first_output_fn=self._get_first_output_value,
+            sample_rows=sample_rows,
+        )
 
     def _get_first_output_value(self, node: Any) -> Any:
         sm = self._scheme.signal_manager
@@ -544,37 +834,13 @@ class OrangeRuntime:
                     return val
         return None
 
-    def _summarize_table(self, table: Any, sample_rows: int = 5) -> dict[str, Any]:
-        dom = table.domain
-        attrs = [a.name for a in dom.attributes]
-        metas = [m.name for m in dom.metas]
-        class_vars = [c.name for c in dom.class_vars]
-        rows_preview: list[dict[str, Any]] = []
-        preview_cols = list(dom.class_vars) + list(dom.metas[:4]) + list(dom.attributes[:6])
-        for i in range(min(sample_rows, len(table))):
-            rows_preview.append({v.name: self._json_safe(table[i, v].value) for v in preview_cols})
-        return {
-            "row_count": len(table),
-            "attribute_count": len(attrs),
-            "attributes_sample": attrs[:40],
-            "class_vars": class_vars,
-            "metas": metas,
-            "sample_rows": rows_preview,
-        }
-
     @classmethod
     def _json_safe(cls, val: Any) -> Any:
-        if val is None or isinstance(val, (str, int, float, bool)):
-            return val
-        if isinstance(val, dict):
-            return {str(k): cls._json_safe(v) for k, v in val.items()}
-        if isinstance(val, (list, tuple, set)):
-            return [cls._json_safe(v) for v in val]
-        if hasattr(val, "abspath"):
-            return str(val.abspath)
-        if hasattr(val, "item"):
-            return val.item()
-        return str(val)
+        return json_safe(val)
+
+    @staticmethod
+    def _summarize_table(table: Any, sample_rows: int = 5) -> dict[str, Any]:
+        return summarize_table(table, sample_rows=sample_rows)
 
     # ------------------------------------------------------------------
     # Screenshot rendering & capture
@@ -735,7 +1001,7 @@ class OrangeRuntime:
         width: int = 1080,
         height: int = 700,
     ) -> dict[str, Any]:
-        """Batch capture the workflow canvas and selected (or all) widgets into `output_dir`."""
+        """Batch capture the workflow canvas and selected (or all) widgets into ``output_dir``."""
         self._require_scheme()
         out_dir = Path(output_dir).resolve()
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -750,7 +1016,7 @@ class OrangeRuntime:
         target_ids = node_ids if node_ids is not None else list(self._id_to_node.keys())
         for nid in target_ids:
             resolved_id, node = self._resolve_node(nid)
-            fname = f"{seq:02d}_{_safe_filename(node.title)}_{resolved_id}.png"
+            fname = f"{seq:02d}_{safe_filename(node.title)}_{resolved_id}.png"
             res = self.capture_widget(resolved_id, out_dir / fname, width=width, height=height)
             captured.append({"kind": "widget", **res})
             seq += 1

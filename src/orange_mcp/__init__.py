@@ -1,3 +1,3 @@
-"""MCP server for inspecting, executing, and screenshotting Orange Data Mining workflows."""
+"""Full-featured MCP server for Orange Data Mining workflows, widgets, add-ons, and Python core."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

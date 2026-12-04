@@ -4,17 +4,17 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "orange-mcp"
-version = "0.1.0"
-description = "MCP server for inspecting, executing, extracting outputs, and screenshotting Orange Data Mining (.ows) workflows"
+version = "0.2.0"
+description = "Full-platform MCP server for Orange Data Mining: widget catalog, workflow builder, live controls, signals, HTML reports, vector plots, add-ons, and Python ML core"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
 authors = [
     { name = "Orange MCP Contributors" }
 ]
-keywords = ["mcp", "orange3", "data-mining", "text-mining", "workflow", "automation"]
+keywords = ["mcp", "orange3", "data-mining", "machine-learning", "workflow", "automation", "bioinformatics", "text-mining"]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "Intended Audience :: Science/Research",
     "Programming Language :: Python :: 3",
@@ -32,7 +32,33 @@ dependencies = [
 [project.optional-dependencies]
 text = [
     "Orange3-Text>=1.17.0",
+    "Orange3-Textable>=3.2.7",
     "PySastrawi>=1.2.1",
+]
+analytics = [
+    "Orange3-Associate>=1.4.0",
+    "Orange3-Explain>=0.6.11",
+    "Orange3-Fairness>=1.0.3",
+    "Orange3-Network>=1.11",
+    "Orange3-Timeseries>=0.6.3",
+    "Orange3-Survival-Analysis>=0.6.3",
+    "Orange3-Geo>=0.6",
+    "Orange3-Educational>=0.8.1",
+    "Orange3-Prototypes>=0.21.2",
+    "Orange3-WorldHappiness>=0.1.12",
+    "Orange3-Pumice>=1.3.0",
+]
+vision = [
+    "Orange3-ImageAnalytics>=0.13.0",
+]
+science = [
+    "Orange3-Bioinformatics>=4.8.8",
+    "Orange3-SingleCell>=1.7.6",
+    "Orange-Spectroscopy>=0.9.4",
+    "Orange-SNOM>=0.1.0",
+]
+all-addons = [
+    "orange-mcp[text,analytics,vision,science]",
 ]
 report = [
     "reportlab>=4.0.0",
